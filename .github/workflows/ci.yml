@@ -7,6 +7,13 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: ${{ matrix.name }}
@@ -99,16 +106,24 @@ jobs:
         run: |
           set -e
           ./kronos --help
-          ! ./kronos --cores 0
-          ! ./kronos --cores 999
-          ! ./kronos --cores abc
-          ! ./kronos --gemm 16
-          ! ./kronos --gemm 99999
-          ! ./kronos --quantum-us 10
-          ! ./kronos --quantum-us 999999
-          ! ./kronos --gemm-kernel bogus
-          ! ./kronos --unknown-flag
-          echo "All CLI negative checks passed!"
+          expect_usage_error() {
+            local rc=0
+            ./kronos "$@" >"$RUNNER_TEMP/cli.out" 2>"$RUNNER_TEMP/cli.err" || rc=$?
+            if [[ $rc != 1 || -s "$RUNNER_TEMP/cli.out" || ! -s "$RUNNER_TEMP/cli.err" ]]; then
+              printf 'Expected usage error (exit 1 and stderr); got %s for %s\n' "$rc" "$*" >&2
+              return 1
+            fi
+          }
+          for n in 0 999 abc -1 +1 1.5 18446744073709551616; do expect_usage_error --cores "$n"; done
+          expect_usage_error --cores
+          expect_usage_error --gemm 16
+          expect_usage_error --gemm 99999
+          expect_usage_error --quantum-us 10
+          expect_usage_error --quantum-us 999999
+          expect_usage_error --gemm-kernel bogus
+          expect_usage_error --unknown-flag
+          expect_usage_error --json --csv
+          expect_usage_error --csv --json
 
       - name: Compile & Run White-Box Adversarial Test Suite
         if: matrix.run_suite
@@ -122,8 +137,8 @@ jobs:
           echo "=== Test Suite (oversubscribed 8 vCores) ==="
           timeout -s KILL 120 ./test_suite --cores 8
 
-  avx512-sde-emulation:
-    name: "Cross-Microarch QEMU-User Matrix (Haswell / SandyBridge / Skylake / Broadwell)"
+  cross-microarch:
+    name: "QEMU x86-64: Nehalem / SandyBridge / Haswell / Skylake-Client"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -156,8 +171,8 @@ jobs:
           timeout -s KILL 180 qemu-x86_64 -cpu Skylake-Client ./kronos --no-color --cores 2 --gemm 128 --quantum-us 4000
           timeout -s KILL 180 qemu-x86_64 -cpu Skylake-Client ./test_suite --cores 2
 
-  asan-and-static-analysis:
-    name: "Static Analysis (cppcheck / clang-tidy) & Warning-Free Audit"
+  static-analysis:
+    name: "GCC/Clang -Werror, ELF metadata, cppcheck"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -167,7 +182,7 @@ jobs:
       - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cppcheck valgrind
+          sudo apt-get install -y cppcheck
 
       - name: Strict GCC + Clang -Werror Build Check
         run: |
@@ -176,11 +191,8 @@ jobs:
 
       - name: Verify ELF Security & DWARF CFI Properties
         run: |
-          readelf -l kronos_gcc_werror | grep -E "GNU_STACK|RWE" || true
-          # Confirm stack is non-executable (RW, not RWE)
-          readelf -l kronos_gcc_werror | grep "GNU_STACK" | grep -v "RWE"
-          # Confirm DWARF .eh_frame unwind info exists for custom assembly symbols
-          readelf --debug-dump=frames kronos_gcc_werror | grep -c "FDE"
+          readelf -lW kronos_gcc_werror | awk '$1 == "GNU_STACK" { n++; if ($(NF-1) != "RW") bad=1 } END { exit (n != 1 || bad) }'
+          readelf --debug-dump=frames kronos_gcc_werror | grep -c ' FDE '
 
       - name: Run cppcheck
         run: |

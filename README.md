@@ -1,6 +1,6 @@
 # KRONOS-X v5.0
 
-Single-file Linux `x86_64` bare-metal-grade preemptive CPU microkernel and dynamic silicon execution engine written in C11 + hand-written `x86_64` assembly (`kernel.c`).
+Single-file Linux `x86_64` userspace fiber runtime, JIT, and CPU benchmark engine written in C11 and hand-written `x86_64` assembly (`kernel.c`).
 
 Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time ISA flags (`-mavx2`, `-mfma`, `-mavx512f`, `-lm` are **not** required) — all SIMD kernels, hardware canaries, and JIT codegen paths are dispatched dynamically from runtime CPUID + XCR0 + per-core ISA intersection.
 
@@ -34,6 +34,10 @@ Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time IS
      - AVX2+FMA `6x16` with aligned-redzone AVX `pack_A`.
      - Portable scalar fallback.
 
+### Runtime contracts
+
+Probe, initialize, and shut down on the same host thread; start each new lifecycle with a fresh probe. Shutdown drains work rather than cancelling it. Cooperative yields may migrate unpinned fibers, but an asynchronous interruption resumes on the same worker. The runtime reserves SIGUSR1 and refuses to disable an active CET shadow stack. K-ISA backward branches require `KBPF_CAP_BOUNDED_LOOP`; raw unbounded memory capabilities are for trusted host programs only.
+
 ## Building & Running (Linux x86_64)
 
 ```bash
@@ -55,7 +59,9 @@ gcc -std=c11 -O3 -Wall -Wextra -Wshadow -Wno-unused-function -Wno-unused-variabl
 
 ## CI Matrix (GitHub Actions)
 
-Every push runs on GitHub Actions across:
+Pull requests and pushes to `main` run on GitHub-hosted Linux runners:
 - **GCC `-O3` strict** (`-Wall -Wextra -Wshadow -Wpedantic -Wconversion`), **Clang `-O3` strict**, **GCC `-O3 -flto -fPIE -pie`**, **GCC `-O3 -no-pie -DKRONOS_SLAB_DEBUG`**, **GCC `-O0 -g`**, **Clang `-O2 -fsanitize=undefined`**, and **GCC `-O2 -static`**.
 - **Strict `-Werror` audit** (GCC + Clang), ELF `GNU_STACK` non-exec check, DWARF `.eh_frame` FDE check, and `cppcheck`.
-- **QEMU-x86_64 cross-microarchitecture verification** on `ubuntu-24.04` (baseline x86-64 glibc) across `Nehalem` (SSE4.2 only, FXSAVE64 + scalar GEMM + non-BMI JIT), `SandyBridge` (AVX1 + XSAVE64), `Haswell` (AVX2 + FMA + BMI1/2 + LZCNT), and `Skylake-Client` (Intel JCC erratum + AVX2/FMA/PREFETCHW), alongside native AVX-512F + AVX-512 VNNI verification on GitHub's Xeon/EPYC runners.
+- **QEMU-x86_64 cross-microarchitecture verification** on `ubuntu-24.04` (baseline x86-64 glibc) across `Nehalem` (SSE4.2 only, FXSAVE64 + scalar GEMM + non-BMI JIT), `SandyBridge` (AVX1 + XSAVE64), `Haswell` (AVX2 + FMA + BMI1/2 + LZCNT), and `Skylake-Client` (Intel JCC erratum + AVX2/FMA/PREFETCHW), with native AVX-512F and VNNI paths exercised when the assigned runner exposes them.
+
+A separate [paired benchmark workflow](.github/workflows/benchmarks.yml) measures the base and candidate on the **same runner** and publishes raw samples and a comparison table. See [hosted validation and methodology](tests/README.md).

@@ -18,6 +18,7 @@
 static int g_t_pass = 0;
 static int g_t_fail = 0;
 
+static void t_report(int ok, const char *name, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void t_report(int ok, const char *name, const char *fmt, ...) {
     va_list ap;
     if (ok) {
@@ -128,7 +129,7 @@ static void test_slab_torture(void) {
     }
 
     /* Verify external-thread (non-worker) depot alloc/free works cleanly */
-    void *ext_ptrs[256];
+    void *ext_ptrs[256] = {0};
     int ext_ok = 1;
     for (int i = 0; i < 256; i++) {
         size_t sz = k_slab_sizes[i & 15];
@@ -146,6 +147,7 @@ static void test_slab_torture(void) {
     /* Verify multi-chunk arena expansion (>16 MiB live) and zero strand corruption */
     const int n_big = 4600; /* 4600 * 4096B = 18.8 MiB > 16 MiB single chunk */
     void **big_arr = (void **)calloc((size_t)n_big, sizeof(void *));
+    if (!big_arr) { perror("calloc multi-chunk test"); exit(EXIT_FAILURE); }
     int chunk_ok = 1;
     for (int i = 0; i < n_big; i++) {
         big_arr[i] = kronos_alloc(4096);
@@ -233,7 +235,7 @@ static void test_scheduler_pin_and_grq_overflow(void) {
     for (int i = 0; i < P * 2; i++) pin_bad += pargs[i].mismatches;
     free(pargs);
 
-    /* Spawn > KRONOS_GLOBAL_RQ_CAP (4096) fibers to exercise GRQ overflow linked list! */
+    /* Integration load; a private, non-draining queue separately verifies actual overflow. */
     const int N_OVF = 6000;
     GrqOvfArg *oargs = (GrqOvfArg *)calloc((size_t)N_OVF, sizeof(GrqOvfArg));
     _Atomic uint64_t got_sum = 0;
@@ -416,12 +418,12 @@ static void test_channel_ext_futex_and_races(void) {
     ExtChanArg sa_fib = { &ch, 4000, 0 };
 
     pthread_t ts, tr;
-    pthread_create(&tr, NULL, ext_recver_thread, &ra_ext);
-    pthread_create(&ts, NULL, ext_sender_thread, &sa_ext);
-    pthread_join(ts, NULL);
+    check_pthread(pthread_create(&tr, NULL, ext_recver_thread, &ra_ext), "create channel receiver");
+    check_pthread(pthread_create(&ts, NULL, ext_sender_thread, &sa_ext), "create channel sender");
+    check_pthread(pthread_join(ts, NULL), "join channel sender");
     /* Now fiber sends remaining items slowly and closes channel, waking blocked ext receiver! */
     kronos_spawn(fiber_sender_slow, &sa_fib);
-    pthread_join(tr, NULL);
+    check_pthread(pthread_join(tr, NULL), "join channel receiver");
     kronos_quiesce_in_flight();
 
     int ext_ok = ((sa_ext.xor_sum ^ sa_fib.xor_sum) == ra_ext.xor_sum);
@@ -436,12 +438,14 @@ static void test_channel_ext_futex_and_races(void) {
     chan_init(&ch2);
     ExtChanArg bp_s = { &ch2, 2000, 0 };
     pthread_t tb;
-    pthread_create(&tb, NULL, ext_sender_thread, &bp_s);
-    sleep_ns_eintr(2000000ULL); /* Guarantee external sender enters tickless FUTEX_WAIT */
+    check_pthread(pthread_create(&tb, NULL, ext_sender_thread, &bp_s), "create backpressure sender");
+    uint64_t limit = deadline_after_ns(monotonic_ns(), UINT64_C(5000000000));
+    while (!atomic_load(&ch2.send_ext_waiters) && monotonic_ns() < limit) sleep_ns_eintr(100000);
+    int registered = atomic_load(&ch2.send_ext_waiters) != 0;
     uint64_t rx = 0, got = 0, v = 0;
     while (got < 2000 && chan_recv_ex(&ch2, &v)) { rx ^= v; got++; }
-    pthread_join(tb, NULL);
-    int bp_ok = (got == 2000 && rx == bp_s.xor_sum);
+    check_pthread(pthread_join(tb, NULL), "join backpressure sender");
+    int bp_ok = registered && got == 2000 && rx == bp_s.xor_sum;
 
     t_report(ext_ok && closed_send_ok && closed_recv_ok && bp_ok,
              "channel_ext_futex_backpressure_and_close",
@@ -469,7 +473,8 @@ static void timer_mass_fiber(void *arg) {
 }
 
 static void test_timer_heap_resize(void) {
-    /* Pin 180 simultaneous sleeping fibers to core 0 -> forces 2x heap growth (64->128->256)! */
+    /* Real timer wakeups must not be early. Test heap growth separately: a
+     * fast controller can legally expire timers before all fibers are armed. */
     const int NT = 180;
     TimerMassArg *args = (TimerMassArg *)calloc((size_t)NT, sizeof(TimerMassArg));
     KronosLatch l;
@@ -487,14 +492,10 @@ static void test_timer_heap_resize(void) {
     for (int i = 0; i < NT; i++) {
         if (args[i].elapsed_ns < args[i].delay_ns) early++;
     }
-    int grew = (g_kern.workers[0].timers.cap >= 256u);
-    int zero_active = (atomic_load(&g_kern.active_timers) == 0u);
+    uint64_t active = atomic_load(&g_kern.active_timers);
     free(args);
-
-    t_report(early == 0 && grew && zero_active,
-             "timer_heap_unlocked_resize_180_on_core0",
-             "early=%d cap=%u active_after=%u",
-             early, g_kern.workers[0].timers.cap, atomic_load(&g_kern.active_timers));
+    t_report(early == 0 && active == 0, "timer_mass_sleep_actual_deadlines",
+             "early=%d cap=%u active_after=%" PRIu64, early, g_kern.workers[0].timers.cap, active);
 }
 
 /* ============================================================================
@@ -566,10 +567,11 @@ static void test_deferred_preemption_nested(void) {
  *          Programs + Edge Cases + AND+CMP0 + Jump-Target Fusion + Fuel + Bounds)
  * ============================================================================ */
 
-static int build_random_valid_prog(uint64_t *rng, KBpfInsn *prog, int max_n) {
+static int build_random_valid_prog(uint64_t *rng, KBpfInsn *prog, int max_n, bool looped) {
     int pc = 0;
+    const int trailer = looped ? 7 : 4;
+    if (max_n < 3 + trailer) return 0;
     int body = 16 + (int)(xorshift64(rng) % 28u);
-    if (body > max_n - 6) body = max_n - 6;
 
     /* Initialize a loop counter in r4 = (r2 & 15) + 1 so loops always terminate */
     prog[pc++] = (KBpfInsn){ KOP_MOV_REG, 4, 2, 0, 0, 0 };
@@ -578,7 +580,7 @@ static int build_random_valid_prog(uint64_t *rng, KBpfInsn *prog, int max_n) {
     int loop_hdr = pc;
 
     int flags_valid = 0;
-    for (int step = 0; step < body && pc < max_n - 5; step++) {
+    for (int step = 0; step < body && pc < max_n - trailer; step++) {
         uint8_t dst = (uint8_t)(xorshift64(rng) % 8u);
         if (dst == 4) dst = 0; /* Keep loop counter r4 monotonic */
         uint8_t src = (uint8_t)(xorshift64(rng) % 8u);
@@ -617,7 +619,7 @@ static int build_random_valid_prog(uint64_t *rng, KBpfInsn *prog, int max_n) {
             int32_t av = (xorshift64(rng) & 3) == 0 ? -1 : ((xorshift64(rng) & 1) ? (imm & 0x7FFFFFFF) : (imm | (int32_t)0x80000000u));
             prog[pc++] = (KBpfInsn){ KOP_AND_IMM, dst, 0, 0, av, 0 }; flags_valid = 0;
             /* Frequently follow with CMP_IMM dst, 0 to stress AND+CMP0 fusion across all CC! */
-            if ((xorshift64(rng) & 1) && pc < max_n - 6) {
+            if ((xorshift64(rng) & 1) && pc < max_n - trailer) {
                 prog[pc++] = (KBpfInsn){ KOP_CMP_IMM, dst, 0, 0, 0, 0 };
                 flags_valid = 1;
             }
@@ -652,9 +654,11 @@ static int build_random_valid_prog(uint64_t *rng, KBpfInsn *prog, int max_n) {
     prog[pc++] = (KBpfInsn){ KOP_XOR_REG, 0, 5, 0, 0, 0 };
     prog[pc++] = (KBpfInsn){ KOP_ADD_REG, 0, 6, 0, 0, 0 };
     prog[pc++] = (KBpfInsn){ KOP_XOR_REG, 0, 7, 0, 0, 0 };
-    prog[pc++] = (KBpfInsn){ KOP_SUB_IMM, 4, 0, 0, 1, 0 };
-    prog[pc++] = (KBpfInsn){ KOP_CMP_IMM, 4, 0, 0, 0, 0 };
-    prog[pc++] = (KBpfInsn){ KOP_JNE,     0, 0, 0, loop_hdr, 0 };
+    if (looped) {
+        prog[pc++] = (KBpfInsn){ KOP_SUB_IMM, 4, 0, 0, 1, 0 };
+        prog[pc++] = (KBpfInsn){ KOP_CMP_IMM, 4, 0, 0, 0, 0 };
+        prog[pc++] = (KBpfInsn){ KOP_JNE, 0, 0, 0, loop_hdr, 0 };
+    }
     prog[pc++] = (KBpfInsn){ KOP_RET,     0, 0, 0, 0, 0 };
     return pc;
 }
@@ -859,8 +863,14 @@ static void test_jit_differential_fuzzer_and_traps(void) {
     int mismatches = 0;
     KBpfInsn prog[KBPF_MAX_INSNS];
     for (int p = 0; p < 500; p++) {
-        int n = build_random_valid_prog(&rng, prog, 96);
-        uint32_t caps = (p & 1) ? KBPF_CAP_BOUNDED_LOOP : KBPF_CAP_NONE;
+        bool looped = (p & 1) != 0;
+        int n = build_random_valid_prog(&rng, prog, 96, looped);
+        uint32_t caps = looped ? KBPF_CAP_BOUNDED_LOOP : KBPF_CAP_NONE;
+        if (looped && kbpf_verify(prog, n, KBPF_CAP_NONE, err, sizeof(err), NULL) == 0) {
+            printf("    [FAIL] loop %d accepted without loop capability\n", p);
+            fuzz_ok = 0;
+            break;
+        }
         KBpfCompiled c;
         if (kbpf_jit_compile(prog, n, caps, &c, err, sizeof(err)) != 0) {
             fuzz_ok = 0;
@@ -959,12 +969,27 @@ static void test_gemm_exhaustive_matrix(void) {
  *  TEST 10: Repeated Kernel Init / Shutdown Lifecycle Cleanliness
  * ============================================================================ */
 
+#include "runtime_regressions.h"
+
 static void test_lifecycle_reinit(void) {
+    /* The probe captured the controller mask before narrowing it. Copy it
+     * before shutdown releases that allocation. Check both sides of restart. */
+    size_t bytes = g_affinity_bytes;
+    cpu_set_t *original = CPU_ALLOC(bytes * CHAR_BIT), *seen = CPU_ALLOC(bytes * CHAR_BIT);
+    if (!original || !seen) { perror("allocate lifecycle CPU masks"); exit(EXIT_FAILURE); }
+    memcpy(original, g_caller_affinity, bytes);
+    int blocked = sigismember(&g_kern.old_main_sigmask, SIGUSR1);
     kronos_shutdown();
-    int ok = 1;
+    int ok = sched_getaffinity(0, bytes, seen) == 0 && CPU_EQUAL_S(bytes, original, seen);
     for (int cycle = 0; cycle < 3; cycle++) {
         int nc = (cycle == 0) ? 1 : ((g_cpu.avail_cpus >= 4) ? 4 : g_cpu.avail_cpus);
+        kronos_probe_silicon(nc);
         kronos_init(nc, 500ULL);
+        if (sched_getaffinity(0, bytes, seen) != 0 || CPU_COUNT_S(bytes, seen) != g_cpu.probed_cpus) ok = 0;
+        for (int k = 0; k < nc; ++k) {
+            int cpu = g_kern.workers[k].hw_cpu;
+            if (!CPU_ISSET_S((size_t)cpu, bytes, original) || !CPU_ISSET_S((size_t)cpu, bytes, seen)) ok = 0;
+        }
         KronosLatch l;
         latch_init(&l, 16);
         _Atomic uint64_t sum = 0;
@@ -974,10 +999,14 @@ static void test_lifecycle_reinit(void) {
         latch_wait(&l);
         if (atomic_load(&sum) != 136ULL) ok = 0;
         kronos_shutdown();
+        sigset_t mask;
+        check_pthread(pthread_sigmask(SIG_SETMASK, NULL, &mask), "query restored mask");
+        if (sigismember(&mask, SIGUSR1) != blocked || sched_getaffinity(0, bytes, seen) != 0 ||
+            !CPU_EQUAL_S(bytes, original, seen) || g_caller_affinity != NULL) ok = 0;
     }
-    /* Re-initialize for clean teardown */
-    kronos_init(g_cpu.avail_cpus, 1000ULL);
-    t_report(ok, "kernel_lifecycle_3x_init_shutdown", "cycles=3 ok=%d", ok);
+    CPU_FREE(original);
+    CPU_FREE(seen);
+    t_report(ok, "kernel_lifecycle_3x_probe_init_shutdown", "cycles=3 affinity_and_signal_mask=%d", ok);
 }
 
 int main(int argc, char **argv) {
@@ -991,10 +1020,7 @@ int main(int argc, char **argv) {
     printf("\n=== KRONOS-X White-Box Adversarial Test Suite ===\n");
     kronos_probe_silicon(req_cores);
     if (req_cores <= 0) req_cores = g_cpu.avail_cpus;
-    if (g_cpu.cet_shstk_active) {
-        fprintf(stderr, "CET SHSTK active & locked\n");
-        return 2;
-    }
+    test_timer_heap_order_without_clock(); /* before any worker or timer controller exists */
 
     printf("Silicon: %s | avail=%d | using=%d vCores | AVX2=%d FMA=%d BMI1=%d BMI2=%d AVX512F=%d\n",
            g_cpu.brand, g_cpu.avail_cpus, req_cores,
@@ -1011,9 +1037,13 @@ int main(int argc, char **argv) {
     test_deferred_preemption_nested();
     test_jit_differential_fuzzer_and_traps();
     test_gemm_exhaustive_matrix();
-    test_lifecycle_reinit();
-
-    kronos_shutdown();
+    test_queue_rollover_and_overflow();
+    test_channel_rollover_and_baton();
+    test_switch_full_mxcsr();
+    test_async_resume_worker();
+    test_scale_only_no_inputs();
+    test_vnni_long_accumulation();
+    test_lifecycle_reinit(); /* leaves the runtime shut down */
 
     printf("\n=== Summary: %d PASSED, %d FAILED ===\n", g_t_pass, g_t_fail);
     return (g_t_fail == 0) ? 0 : 1;

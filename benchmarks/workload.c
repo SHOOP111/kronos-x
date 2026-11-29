@@ -1,0 +1,168 @@
+/* The SAME driver is compiled against the base and head kernel.c on one CI
+ * machine. Keep to their common API. No calibration, validation or printing
+ * inside a timed region except the normal scheduling/join cost of the work. */
+#define KRONOS_NO_MAIN
+#include "kernel.c"
+
+enum { YIELDS = 20000, PAIRS = 60000, MESSAGES = 30000, TRIALS = 5 };
+
+typedef struct {
+    KronosLatch *done;
+    KronosChan *ch;
+    unsigned id;
+    uint64_t count, sum;
+} BenchArg;
+
+static void bench_yield(void *arg) {
+    BenchArg *a = arg;
+    for (int i = 0; i < YIELDS; ++i) kronos_yield();
+    a->count = YIELDS;
+    latch_done(a->done);
+}
+
+static void bench_slab(void *arg) {
+    BenchArg *a = arg;
+    void *live[16];
+    uint64_t checksum = 0;
+    for (int i = 0; i < PAIRS; i += 16) {
+        for (int j = 0; j < 16; ++j) {
+            live[j] = kronos_alloc(k_slab_sizes[j]);
+            *(volatile uint64_t *)live[j] = (unsigned)(i + j);
+        }
+        for (int j = 0; j < 16; ++j) {
+            checksum += *(volatile uint64_t *)live[j];
+            kronos_free(live[j], k_slab_sizes[j]);
+        }
+    }
+    a->sum = checksum;
+    latch_done(a->done);
+}
+
+static void bench_send(void *arg) {
+    BenchArg *a = arg;
+    for (unsigned i = 1; i <= MESSAGES; ++i)
+        if (!chan_send(a->ch, (uint64_t)a->id * MESSAGES + i)) abort();
+    latch_done(a->done);
+}
+
+static void bench_recv(void *arg) {
+    BenchArg *a = arg;
+    uint64_t v, count = 0, sum = 0;
+    while (chan_recv_ex(a->ch, &v)) { ++count; sum += v; }
+    a->count = count;
+    a->sum = sum;
+    latch_done(a->done);
+}
+
+static void require_result(bool ok, const char *workload) {
+    if (!ok) { fprintf(stderr, "Incorrect benchmark result: %s\n", workload); exit(EXIT_FAILURE); }
+}
+
+static uint64_t delta(uint64_t start) {
+    uint64_t end = monotonic_ns();
+    require_result(end > start, "monotonic clock");
+    return end - start;
+}
+
+static double bench_gemm(int n, const GemmKernelDesc *kd) {
+    size_t elems = (size_t)n * n;
+    float *a = xaligned_alloc(64, elems * sizeof(*a)), *b = xaligned_alloc(64, elems * sizeof(*b));
+    float *c = xaligned_alloc(64, elems * sizeof(*c));
+    uint64_t rng = UINT64_C(0xcbfeed07);
+    for (size_t i = 0; i < elems; ++i) {
+        /* Exactly representable FP32 products and sums for these dimensions. */
+        a[i] = (float)((int)(xorshift64(&rng) & 31u) - 16) * 0.125f;
+        b[i] = (float)((int)(xorshift64(&rng) & 31u) - 16) * 0.125f;
+    }
+    GemmWorkspace ws = {0};
+    GemmTuning tun = kronos_autotune_gemm(kd);
+    uint64_t elapsed[TRIALS];
+    for (int t = -1; t < TRIALS; ++t) {
+        uint64_t start = monotonic_ns();
+        kronos_sgemm_ex(n, n, n, 1.0f, a, b, 0.0f, c, tun, kd, &ws);
+        uint64_t ns = delta(start);
+        if (t >= 0) elapsed[t] = ns;
+    }
+    for (int k = 0; k < 32; ++k) {
+        size_t row = (size_t)(xorshift64(&rng) % (unsigned)n), col = (size_t)(xorshift64(&rng) % (unsigned)n);
+        double dot = 0;
+        for (int p = 0; p < n; ++p) dot += (double)a[row*n + p] * b[(size_t)p*n + col];
+        require_result(c[row*n + col] == (float)dot, "SGEMM");
+    }
+    for (int i = 1; i < TRIALS; ++i) {
+        uint64_t v = elapsed[i];
+        int j = i;
+        while (j && elapsed[j-1] > v) { elapsed[j] = elapsed[j-1]; --j; }
+        elapsed[j] = v;
+    }
+    gemm_ws_destroy(&ws);
+    free(a); free(b); free(c);
+    return 2.0 * n * n * n / (double)elapsed[TRIALS/2];
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    int p = atoi(argv[1]), n = atoi(argv[2]); /* arguments supplied by the CI driver */
+    if (p < 1 || p > KRONOS_MAX_CORES || n < 64 || n > 2048) return 2;
+    uint64_t shstk = 0;
+    if (sys_arch_prctl_raw(0x5005, (unsigned long)&shstk) == 0 && (shstk & 1u)) {
+        fprintf(stderr, "Cannot benchmark RET-based fiber switching with shadow stacks active\n"); return 2;
+    }
+    g_out_mode = OUT_JSON;
+    kronos_probe_silicon(p);
+    const GemmKernelDesc *kd = NULL;
+    if (!strcmp(argv[3], "widest")) {
+        kd = g_cpu.has_avx512f ? &g_gemm_avx512 :
+            (g_cpu.has_avx2 && g_cpu.has_fma ? &g_gemm_avx2 : &g_gemm_scalar);
+    } else if (!strcmp(argv[3], "avx512-9x48")) {
+        if (g_cpu.has_avx512f) kd = &g_gemm_avx512_9x48;
+    } else if (!strcmp(argv[3], "avx2")) {
+        if (g_cpu.has_avx2 && g_cpu.has_fma) kd = &g_gemm_avx2;
+    } else if (!strcmp(argv[3], "scalar")) kd = &g_gemm_scalar;
+    else return 2;
+    if (!kd) { puts("{\"skipped\":\"requested ISA unavailable\"}"); return 0; }
+    kronos_init(p, 1000);
+    double gflops = bench_gemm(n, kd);
+
+    BenchArg args[2 * KRONOS_MAX_CORES] = {{0}};
+    KronosLatch done;
+    latch_init(&done, (uint32_t)(2 * p));
+    for (int i = 0; i < 2*p; ++i) args[i].done = &done;
+    uint64_t start = monotonic_ns();
+    kronos_spawn_batch_pinned(bench_yield, args, sizeof(args[0]), 2*p, 0);
+    latch_wait(&done);
+    double yield_ns = (double)delta(start) / (2*p*YIELDS);
+    for (int i = 0; i < 2*p; ++i) require_result(args[i].count == YIELDS, "yield");
+
+    latch_init(&done, (uint32_t)p);
+    start = monotonic_ns();
+    kronos_spawn_batch_pinned(bench_slab, args, sizeof(args[0]), p, 0);
+    latch_wait(&done);
+    double slab = 2.0 * p * PAIRS * 1000.0 / (double)delta(start);
+    for (int i = 0; i < p; ++i) require_result(args[i].sum == (uint64_t)PAIRS*(PAIRS-1)/2, "slab");
+
+    KronosChan ch;
+    chan_init(&ch);
+    KronosLatch prod;
+    latch_init(&prod, (uint32_t)p);
+    latch_init(&done, (uint32_t)p);
+    for (int i = 0; i < p; ++i) {
+        args[i] = (BenchArg){.done=&prod, .ch=&ch, .id=(unsigned)i};
+        args[p+i] = (BenchArg){.done=&done, .ch=&ch};
+    }
+    start = monotonic_ns();
+    kronos_spawn_batch(bench_recv, args+p, sizeof(args[0]), p, 0);
+    kronos_spawn_batch(bench_send, args, sizeof(args[0]), p, 0);
+    latch_wait(&prod);
+    chan_close(&ch);
+    latch_wait(&done);
+    uint64_t msgs = (uint64_t)p * MESSAGES, received = 0, sum = 0;
+    double mmsgs = (double)msgs * 1000.0 / (double)delta(start);
+    for (int i = 0; i < p; ++i) { received += args[p+i].count; sum += args[p+i].sum; }
+    require_result(received == msgs && sum == msgs*(msgs+1)/2, "channel");
+    kronos_shutdown();
+    printf("{\"kernel\":\"%s\",\"cores\":%d,\"dim\":%d,\"gemm_gflops\":%.6f,"
+           "\"yield_ns\":%.6f,\"slab_mops\":%.6f,\"channel_mmsgs\":%.6f}\n",
+           kd->short_name, p, n, gflops, yield_ns, slab, mmsgs);
+    return 0;
+}
