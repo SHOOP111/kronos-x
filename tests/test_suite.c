@@ -979,8 +979,18 @@ static void test_lifecycle_reinit(void) {
     if (!original || !seen) { perror("allocate lifecycle CPU masks"); exit(EXIT_FAILURE); }
     memcpy(original, g_caller_affinity, bytes);
     int blocked = sigismember(&g_kern.old_main_sigmask, SIGUSR1);
+    sigset_t other, before, after;
+    sigemptyset(&other); sigaddset(&other, SIGUSR2);
+    check_pthread(pthread_sigmask(SIG_SETMASK, NULL, &before), "query host mask");
+    int was_blocked = sigismember(&before, SIGUSR2);
+    check_pthread(pthread_sigmask(was_blocked ? SIG_UNBLOCK : SIG_BLOCK, &other, NULL), "change unrelated mask");
+    struct sigaction original_action = g_kern.old_sigusr1, restored;
     kronos_shutdown();
-    int ok = sched_getaffinity(0, bytes, seen) == 0 && CPU_EQUAL_S(bytes, original, seen);
+    check_pthread(pthread_sigmask(SIG_SETMASK, NULL, &after), "query host mask after shutdown");
+    int ok = sigismember(&after, SIGUSR2) != was_blocked &&
+             sigaction(SIGUSR1, NULL, &restored) == 0 && restored.sa_handler == original_action.sa_handler &&
+             sched_getaffinity(0, bytes, seen) == 0 && CPU_EQUAL_S(bytes, original, seen);
+    check_pthread(pthread_sigmask(was_blocked ? SIG_BLOCK : SIG_UNBLOCK, &other, NULL), "restore unrelated mask");
     for (int cycle = 0; cycle < 3; cycle++) {
         int nc = (cycle == 0) ? 1 : ((g_cpu.avail_cpus >= 4) ? 4 : g_cpu.avail_cpus);
         kronos_probe_silicon(nc);
@@ -1004,12 +1014,39 @@ static void test_lifecycle_reinit(void) {
         if (sigismember(&mask, SIGUSR1) != blocked || sched_getaffinity(0, bytes, seen) != 0 ||
             !CPU_EQUAL_S(bytes, original, seen) || g_caller_affinity != NULL) ok = 0;
     }
+    kronos_probe_silicon(1);
+    kronos_shutdown(); /* release a probe that never started workers */
+    kronos_shutdown(); /* idle shutdown is a no-op */
+    ok &= !g_caller_affinity && !g_cpu.probed_cpus && sched_getaffinity(0, bytes, seen) == 0 && CPU_EQUAL_S(bytes, original, seen);
     CPU_FREE(original);
     CPU_FREE(seen);
     t_report(ok, "kernel_lifecycle_3x_probe_init_shutdown", "cycles=3 affinity_and_signal_mask=%d", ok);
 }
 
+static void *wrong_controller(void *arg) {
+    (void)arg;
+    kronos_shutdown();
+    return NULL;
+}
+
+/* Each invalid transition runs in its own CI process. Returning 2 means the
+ * test reached a line that should have been rejected with EXIT_FAILURE. */
+static int invalid_lifecycle(const char *which) {
+    if (!strcmp(which, "unprobed")) { kronos_init(1, 500); return 2; }
+    kronos_probe_silicon(1);
+    kronos_init(1, 500);
+    if (!strcmp(which, "double-init")) kronos_init(1, 500);
+    else if (!strcmp(which, "stale")) { kronos_shutdown(); kronos_init(1, 500); }
+    else if (!strcmp(which, "wrong-thread")) {
+        pthread_t t;
+        check_pthread(pthread_create(&t, NULL, wrong_controller, NULL), "create wrong controller");
+        check_pthread(pthread_join(t, NULL), "join wrong controller");
+    }
+    return 2;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--invalid-lifecycle")) return invalid_lifecycle(argv[2]);
     int req_cores = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cores") == 0 && i + 1 < argc) {
@@ -1018,8 +1055,16 @@ int main(int argc, char **argv) {
     }
 
     printf("\n=== KRONOS-X White-Box Adversarial Test Suite ===\n");
+    KronosFpImage original_fp;
+    fp_enter_default(&original_fp);
+    kronos_mxcsr_set(0x3f82u); kronos_fcw_set(0x077fu);
     kronos_probe_silicon(req_cores);
+    int fp_ok = kronos_mxcsr_get() == 0x3f82u && kronos_fcw_get() == 0x077fu;
+    fp_restore(&original_fp);
+    t_report(fp_ok, "probe_preserves_controller_fp", "non-default rounding and sticky flags");
     if (req_cores <= 0) req_cores = g_cpu.avail_cpus;
+    test_cache_topology();
+    test_pinned_fifo_batches();
     test_61_dispatch_fairness();
     test_and_jcc_layout();
     test_timer_heap_order_without_clock(); /* before any worker or timer controller exists */
@@ -1031,6 +1076,10 @@ int main(int argc, char **argv) {
     kronos_init(req_cores, 500ULL);
 
     test_slab_torture();
+    test_batch_arguments();
+    test_barrier_io_progress();
+    test_jit_demand_and_snapshot();
+    test_empty_microkernels();
     test_scheduler_pin_and_grq_overflow();
     test_latch_semantics();
     test_dissem_barrier_wrap();

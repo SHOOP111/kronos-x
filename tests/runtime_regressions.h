@@ -277,4 +277,153 @@ static void test_vnni_long_accumulation(void) {
     t_report(ok, "long_vnni", "positive and negative sums beyond int32 lanes, up to 32769 blocks");
 }
 
+static void test_pinned_fifo_batches(void) {
+    PinnedQueue q;
+    KronosFiber f[6] = {0};
+    pinned_q_init(&q);
+    pinned_q_push_local(&q, f);
+    pinned_q_push(&q, f+1); pinned_q_push(&q, f+2);
+    pinned_q_push_local(&q, f+3); /* harvest both older remote entries */
+    pinned_q_push(&q, f+4);
+    int ok = pinned_q_pop_nopreempt(&q) == f;
+    pinned_q_push_local(&q, f+5);
+    for (int i = 1; i < 6; ++i) {
+        if (!pinned_q_has_item(&q) || pinned_q_pop_nopreempt(&q) != f+i || f[i].next_waiter) ok = 0;
+    }
+    t_report(ok && !pinned_q_has_item(&q) && !pinned_q_pop_nopreempt(&q), "pinned_local_remote_fifo",
+             "two remote batches interspersed with owner pushes and pops");
+}
+
+static _Atomic unsigned batch_nulls;
+static void count_batch_arg(void *arg) {
+    atomic_fetch_add_explicit(arg ? (_Atomic unsigned *)arg : &batch_nulls, 1, memory_order_relaxed);
+}
+
+static void test_batch_arguments(void) {
+    _Atomic unsigned shared = 0;
+    kronos_spawn_batch(NULL, NULL, SIZE_MAX, 0, 0);
+    kronos_spawn_batch(count_batch_arg, NULL, 0, 7, 0);
+    kronos_spawn_batch_pinned(count_batch_arg, NULL, 32, 5, 0);
+    kronos_spawn_batch(count_batch_arg, &shared, 0, 3, 0);
+    kronos_quiesce_in_flight();
+    t_report(atomic_load(&batch_nulls) == 12 && atomic_load(&shared) == 3,
+             "batch_null_and_shared_arguments", "empty, NULL with/without stride, repeated non-NULL argument");
+}
+
+typedef struct { KronosDissemBarrier bar; KronosLatch done; int fd[2], read_ok, write_ok; } IoBarrier;
+
+static void io_barrier_reader(void *arg) {
+    IoBarrier *a = arg;
+    char b = 0;
+    a->read_ok = kronos_async_read(a->fd[0], &b, 1) == 1 && b == 'K';
+    uint32_t epoch = 0;
+    dissem_wait_group(&a->bar, 0, 0, 2, &epoch);
+    latch_done(&a->done);
+}
+
+static void io_barrier_writer(void *arg) {
+    IoBarrier *a = arg;
+    int pending = kronos_self()->io.pending != 0;
+    a->write_ok = send(a->fd[1], "K", 1, MSG_NOSIGNAL) == 1 && pending;
+    (void)shutdown(a->fd[1], SHUT_WR);
+    uint32_t epoch = 0;
+    /* No other worker can poll this reactor or run either participant. */
+    dissem_wait_group(&a->bar, 0, 1, 2, &epoch);
+    latch_done(&a->done);
+}
+
+static void test_barrier_io_progress(void) {
+    IoBarrier a = {0};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, a.fd)) { perror("socketpair"); exit(1); }
+    dissem_init(&a.bar, 2); latch_init(&a.done, 2);
+    kronos_enqueue_fiber(kronos_prepare_fiber(io_barrier_reader, &a, 0, 0));
+    kronos_enqueue_fiber(kronos_prepare_fiber(io_barrier_writer, &a, 0, 0));
+    latch_wait(&a.done);
+    char ignored;
+    bool outside = kronos_async_read(a.fd[0], &ignored, 1) == -1 && errno == EPERM;
+    close(a.fd[0]); close(a.fd[1]);
+    t_report(a.read_ok && a.write_ok && outside, "barrier_drives_owner_reactor",
+             "pending read, nonpreemptible barrier peers on worker 0, outside-fiber rejection");
+}
+
+static void test_jit_demand_and_snapshot(void) {
+    const KBpfInsn p[] = {
+        {.op=KOP_MOV_IMM,.dst=4,.imm32=3}, {.op=KOP_ADD_REG,.dst=6,.src=7}, {.op=KOP_XOR_REG,.dst=7,.src=6},
+        {.op=KOP_SUB_IMM,.dst=4,.imm32=1}, {.op=KOP_CMP_IMM,.dst=4}, {.op=KOP_JNE,.imm32=1},
+        {.op=KOP_MOV_REG,.dst=0,.src=1}, {.op=KOP_RET},
+        {.op=KOP_JMP,.imm32=0} /* unreachable and must not add an emitted backedge */
+    };
+    KBpfAnalysis an;
+    KBpfCompiled c;
+    int ok = kbpf_verify(p, 9, KBPF_CAP_BOUNDED_LOOP, NULL, 0, &an) == 0 && an.backedges == 1 &&
+             an.dead[1] && an.dead[2] && !an.dead[3] && !(an.prologue_zero_mask & 0xc0u);
+    if (kbpf_jit_compile(p, 9, KBPF_CAP_BOUNDED_LOOP, &c, NULL, 0) == 0) {
+        ok &= kbpf_call_jit(c.fn, 37, 0, 0) == 37 && c.dce_elided == 2;
+        kbpf_jit_free(&c);
+    } else ok = 0;
+    /* One legal data store to a caller-owned immediate. The current call
+     * must see its original literal; only a subsequent call sees the edit. */
+    KBpfInsn data[] = {{.op=KOP_STORE64,.dst=2,.src=1,.idx=0}, {.op=KOP_MOV_IMM64,.dst=0,.imm64=37}, {.op=KOP_RET}};
+    uint32_t caps = KBPF_CAP_MEM_BOUNDED | KBPF_CAP_MEM_WR;
+    ok &= kbpf_exec_interp_ex(data, 3, caps, (uintptr_t)&data[1].imm64, 73, 8) == 37;
+    ok &= data[1].imm64 == 73 && kbpf_exec_interp_ex(data, 3, caps, 0, 0, 0) == 73;
+    t_report(ok, "jit_dead_recurrence_and_interp_snapshot", "observable control retained; stable checked instructions");
+}
+
+static void test_empty_microkernels(void) {
+    const GemmKernelDesc *kernels[] = {&g_gemm_scalar, &g_gemm_avx2, &g_gemm_avx512, &g_gemm_avx512_9x48};
+    float c[GEMM_MAX_NR * GEMM_MAX_MR], before[GEMM_MAX_NR * GEMM_MAX_MR];
+    for (size_t i = 0; i < sizeof(c)/sizeof(*c); ++i) c[i] = -0.0f;
+    memcpy(before, c, sizeof(c));
+    for (size_t i = 0; i < sizeof(kernels)/sizeof(*kernels); ++i) {
+        const GemmKernelDesc *kd = kernels[i];
+        if (kd->isa_tier == 2 && !g_cpu.has_avx512f) continue;
+        if (kd->isa_tier == 1 && !(g_cpu.has_avx2 && g_cpu.has_fma)) continue;
+        kd->ukernel(0, NULL, NULL, c, GEMM_MAX_NR*4, 1, 1.0f);
+        if (kd->edge_ukernel) kd->edge_ukernel(0, NULL, NULL, c, GEMM_MAX_NR*4, gemm_pack_edge_ctrl(1, 3, 7), 1.0f);
+    }
+    if (g_cpu.has_avx) kronos_pack_a_mr6_avx2_8k(-8, NULL, 0, NULL, 0, 1.0f);
+    if (g_cpu.has_avx512f) {
+        kronos_pack_a_mr14_avx512_16k(-16, NULL, 0, NULL, 0, 1.0f);
+        kronos_pack_a_mr9_avx512_16k(-16, NULL, 0, NULL, 0, 1.0f);
+    }
+    t_report(!memcmp(c, before, sizeof(c)), "empty_microkernels_preserve_signed_zero", "no-op beta=1; nonpositive pack lengths");
+}
+
+static void test_cache_topology(void) {
+    char tmp[] = "/tmp/kronos-cache-XXXXXX";
+    if (!mkdtemp(tmp)) { perror("mkdtemp"); exit(1); }
+    int dir = open(tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) { perror("open cache fixture"); exit(1); }
+    const char *indices[] = {"index2", "index7", "index9"};
+    const char *keys[] = {"level", "type", "shared_cpu_list"};
+    const char *values[][3] = {{"2", "Instruction", "3"}, {"2", "Unified", "18-19"}, {"3", "Data", "4,8"}};
+    for (int i = 0; i < 3; ++i) {
+        if (mkdirat(dir, indices[i], 0700)) { perror("mkdir cache index"); exit(1); }
+        for (int j = 0; j < 3; ++j) {
+            char path[64]; snprintf(path, sizeof(path), "%s/%s", indices[i], keys[j]);
+            int fd = openat(dir, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            size_t len = strlen(values[i][j]);
+            if (fd < 0 || write(fd, values[i][j], len) != (ssize_t)len || close(fd)) { perror("write cache fixture"); exit(1); }
+        }
+    }
+    int ok = cache_domain_at(tmp, 2) == 18 && cache_domain_at(tmp, 3) == 4 && cache_domain_at(tmp, 1) < 0;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            char path[64]; snprintf(path, sizeof(path), "%s/%s", indices[i], keys[j]);
+            if (unlinkat(dir, path, 0)) ok = 0;
+        }
+        if (unlinkat(dir, indices[i], AT_REMOVEDIR)) ok = 0;
+    }
+    close(dir);
+    if (rmdir(tmp)) ok = 0;
+    int saved[4], ids[] = {18, 18, 4, -1};
+    memcpy(saved, g_cpu.ordered_l2, sizeof(saved)); memcpy(g_cpu.ordered_l2, ids, sizeof(ids));
+    CpuCoreSample sample = {.l2_bytes=600, .l2_shared=2};
+    ok &= active_l2_bytes(&sample, 0, 3) == 300 && active_l2_bytes(&sample, 2, 3) == 600 &&
+          active_l2_bytes(&sample, 3, 4) == 300;
+    memcpy(g_cpu.ordered_l2, saved, sizeof(saved));
+    t_report(ok, "sysfs_cache_levels_and_active_sharing", "noncanonical indices, instruction-only L2, missing domain");
+}
+
 #endif

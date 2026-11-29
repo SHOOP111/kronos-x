@@ -137,6 +137,16 @@ jobs:
           echo "=== Test Suite (oversubscribed 8 vCores) ==="
           timeout -s KILL 120 ./test_suite --cores 8
 
+      - name: Reject invalid runtime lifecycle transitions without hanging or crashing
+        if: matrix.run_cli
+        run: |
+          for misuse in unprobed double-init stale wrong-thread; do
+            rc=0
+            timeout -k 2 10 ./test_suite --invalid-lifecycle "$misuse" > /dev/null 2> lifecycle.err || rc=$?
+            [[ $rc == 1 ]]
+            grep -Eq 'requires an active CPU probe on this thread|Runtime already running' lifecycle.err
+          done
+
   reactor-contract:
     name: Native Stage 6 (raw ring, forced epoll, seccomp fallback)
     runs-on: ubuntu-24.04
@@ -161,6 +171,15 @@ jobs:
             timeout -k 5 45 ./deny-uring "$denied" ./kronos --io-only --cores 4 --json > report.json
             python3 tests/check_io_report.py epoll < report.json
           done
+      - name: Headerless backend path and independently denied membarrier execution
+        run: |
+          gcc -std=c11 -O3 -Wall -Wextra -Wshadow -Werror -pthread -DKRONOS_NO_URING kernel.c -o kronos-no-ring
+          timeout -k 5 45 ./deny-uring expedited ./kronos-no-ring --io-only --cores 2 --json > report.json
+          python3 tests/check_io_report.py epoll < report.json
+          rc=0
+          KRONOS_IO_BACKEND=uring timeout -k 2 10 ./kronos-no-ring --io-only --cores 1 > /dev/null 2> required.err || rc=$?
+          [[ $rc == 1 ]]
+          grep -F 'required io_uring reactor' required.err
       - name: Native ring completions (no silent fallback)
         run: |
           for iteration in 1 2 3; do

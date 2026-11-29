@@ -64,6 +64,30 @@ static uint64_t delta(uint64_t start) {
     return end - start;
 }
 
+static double bench_jit_compile(void) {
+    /* A full-length, straight-line chain whose temporary is never observed.
+     * Include verifier, layout, W^X seal and retirement; execute after timing. */
+    KBpfInsn p[KBPF_MAX_INSNS];
+    for (int i = 0; i < KBPF_MAX_INSNS - 2; ++i)
+        p[i] = (KBpfInsn){.op=KOP_ADD_IMM, .dst=5, .imm32=i+1};
+    p[KBPF_MAX_INSNS-2] = (KBpfInsn){.op=KOP_MOV_REG, .dst=0, .src=1};
+    p[KBPF_MAX_INSNS-1] = (KBpfInsn){.op=KOP_RET};
+    enum { REPS = 24 };
+    uint64_t elapsed = 0;
+    for (int i = -1; i < REPS; ++i) {
+        KBpfCompiled c;
+        uint64_t start = monotonic_ns();
+        int rc = kbpf_jit_compile(p, KBPF_MAX_INSNS, KBPF_CAP_NONE, &c, NULL, 0);
+        uint64_t compile_ns = delta(start);
+        require_result(!rc && kbpf_call_jit(c.fn, 73, 0, 0) == 73, "compile dead chain");
+        start = monotonic_ns();
+        kbpf_jit_free(&c);
+        uint64_t free_ns = delta(start);
+        if (i >= 0) elapsed += compile_ns + free_ns;
+    }
+    return (double)elapsed / (1000.0 * REPS);
+}
+
 static double bench_gemm(int n, const GemmKernelDesc *kd) {
     size_t elems = (size_t)n * n;
     float *a = xaligned_alloc(64, elems * sizeof(*a)), *b = xaligned_alloc(64, elems * sizeof(*b));
@@ -123,6 +147,7 @@ int main(int argc, char **argv) {
     if (!kd) { puts("{\"skipped\":\"requested ISA unavailable\"}"); return 0; }
     kronos_init(p, 1000);
     double gflops = bench_gemm(n, kd);
+    double compile_us = bench_jit_compile();
 
     BenchArg args[2 * KRONOS_MAX_CORES] = {{0}};
     KronosLatch done;
@@ -170,7 +195,7 @@ int main(int argc, char **argv) {
     require_result(received == msgs && sum == msgs*(msgs+1)/2, "channel");
     kronos_shutdown();
     printf("{\"kernel\":\"%s\",\"cores\":%d,\"dim\":%d,\"gemm_gflops\":%.6f,"
-           "\"yield_ns\":%.6f,\"mux_yield_ns\":%.6f,\"slab_mops\":%.6f,\"channel_mmsgs\":%.6f}\n",
-           kd->short_name, p, n, gflops, yield_ns, mux_ns, slab, mmsgs);
+           "\"yield_ns\":%.6f,\"mux_yield_ns\":%.6f,\"slab_mops\":%.6f,\"channel_mmsgs\":%.6f,\"jit_compile_us\":%.6f}\n",
+           kd->short_name, p, n, gflops, yield_ns, mux_ns, slab, mmsgs, compile_us);
     return 0;
 }

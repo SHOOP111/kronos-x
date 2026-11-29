@@ -8,7 +8,7 @@ Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time IS
 
 1. **Silicon & Topology Probe (`Section 1`)**
    - Full active-core ISA intersection (CPUID leaf `0x1A` + `sysfs`) for heterogeneous P/E-core CPUs.
-   - NUMA node + package + L3 CCD topology ordering and active-set L2 sharing calculation.
+   - NUMA node + package + L3 domain ordering and active-set L2 sharing. Sysfs data/unified caches are identified by level and type, not a hard-coded `indexN`.
    - Bracketed median-of-5 TSC frequency calibration, `PAUSE` latency calibration, and boot-time hardware FMA peak micro-probes (SSE2, AVX2+FMA, AVX-512F).
    - Hybrid-aware grouped per-TID Linux `perf_event_open` PMU reader with multiplexing guard.
 2. **Raw Linux Syscalls & Primitives (`Section 2`)**
@@ -22,17 +22,17 @@ Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time IS
    - Stack-safe `XSAVE64`/`XRSTOR64` async preemption trampoline preserving GPRs, flags (including `CF`/`DF`), x87, MXCSR, XMM/YMM/ZMM, opmasks `k0..k7`, and the 128 B System V red zone.
    - Hardware AVX-512 VNNI `vpdpbusd` `u8*s8` dot-product kernel.
 5. **Lock-Free M:N Work-Stealing Scheduler & Tickless LAPIC (`Section 5`)**
-   - Strict C11 Chase-Lev work-stealing deques, cache-line-strided MPMC per-worker inboxes, overflow-safe lock-free global run queue, and non-stealable per-core pinned queues for strict NUMA/L3 locality.
+   - Strict C11 Chase-Lev work-stealing deques, cache-line-strided MPMC per-worker inboxes, overflow-safe lock-free global run queue, and non-stealable per-worker pinned FIFOs. Remote producers append under a lock; the owner imports whole batches and services local handoffs without locking in the uncontended case.
    - NUMA/L3-CCD-biased steal-half fanout, per-worker unlocked-resize binary min-heap timers, 0 Hz tickless absolute-time LAPIC controller, writer-locked seqlock executable code ranges, and static-link guard.
 6. **Synchronization & IPC (`Section 6`)**
    - 4-state UAF-proof `KronosLatch`, bank-parity-preserving wrap-safe $O(\log P)$ dissemination barrier (`KronosDissemBarrier`), and linearizable Vyukov MPMC channel (`KronosChan`) with bit-63 atomic close and tickless external futex waiters.
 7. **Sandboxed K-ISA Verifier & Optimizing W^X JIT (`Section 7`)**
-   - 57-opcode register ISA with static CFG/RFLAGS/capability verification, iterative fixed-point dead-code elimination, hardware backedge fuel metering (`KBPF_CAP_BOUNDED_LOOP`), byte-bounded Spectre-v1 `lfence` memory sandboxing (`KBPF_CAP_MEM_BOUNDED`), Intel JCC-erratum alignment guards, BMI1/BMI2/LZCNT/POPCNT emission, rel8/rel32 relaxation, and `PROT_NONE` W^X page recycling.
+   - 57-opcode register ISA with static CFG/RFLAGS/capability verification, observable-result liveness / dead-code elimination (including loop-carried dead arithmetic), hardware backedge fuel metering (`KBPF_CAP_BOUNDED_LOOP`), byte-bounded Spectre-v1 `lfence` memory sandboxing (`KBPF_CAP_MEM_BOUNDED`), Intel JCC-erratum alignment guards, BMI1/BMI2/LZCNT/POPCNT emission, rel8/rel32 relaxation, and `PROT_NONE` W^X page recycling.
 8. **Double-Buffered Persistent-Fiber BLIS SGEMM Engine (`Section 8`)**
    - Analytical L1d/active-L2 blocking, balanced `kc_step`/`nc_step`, strictly core-pinned NUMA/L3 workers, full `NN`/`NT`/`TN`/`TT` transpose support, and dynamic kernel dispatch:
      - AVX-512F `14x32` and `9x48` (2.25 FMAs/load) with staggered LFB-safe `prefetchw`, zero-copy AVX-512 opmask edge kernels, and SIMD `pack_A`/`pack_B` (`MR=14` and `MR=9`).
      - AVX2+FMA `6x16` with aligned-redzone AVX `pack_A`.
-     - Portable scalar fallback.
+     - Portable C fallback accumulating two rows at a time, in the original reduction order.
 
 ### Fiber I/O
 
@@ -50,7 +50,11 @@ Each worker owns its SQ, CQ, and epoll instance. The CQ fd, a nonblocking eventf
 
 ### Runtime contracts
 
-Probe, initialize, and shut down on the same host thread; start each new lifecycle with a fresh probe. Shutdown drains work rather than cancelling it. Cooperative yields may migrate unpinned fibers, but an asynchronous interruption resumes on the same worker. The runtime reserves SIGUSR1 and refuses to disable an active CET shadow stack. K-ISA backward branches require `KBPF_CAP_BOUNDED_LOOP`; raw unbounded memory capabilities are for trusted host programs only.
+Serialize lifecycle calls on one host thread. Probe before each initialization; shutdown may also release a probe without starting workers and is a no-op when already idle. It drains work rather than cancelling it, restores controller affinity and restores only the reserved `SIGUSR1` mask bit. The probe preserves the controller’s floating-point environment. A second init or a different controller thread is rejected rather than replacing live worker state.
+
+Cooperative yields may migrate unpinned fibers; asynchronous interruptions resume on the same worker. The runtime reserves SIGUSR1 and refuses to disable an active CET shadow stack. Batch submission accepts a null argument base (every callback receives `NULL`) or a zero stride (shared argument); otherwise the caller supplies the complete array and keeps it alive until callbacks are done.
+
+Both the checked K-ISA interpreter and JIT verify a private instruction snapshot. The input must be stable while copied. For bounded memory operations, the host must supply a valid buffer of the given byte length; raw unbounded memory capabilities are for trusted host programs only. Backward branches require `KBPF_CAP_BOUNDED_LOOP`.
 
 ## Building & Running (Linux x86_64)
 
