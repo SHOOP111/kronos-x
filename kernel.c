@@ -444,7 +444,7 @@ static inline uint64_t rdtsc_begin(void) {
 }
 
 static inline uint64_t rdtsc_end(void) {
-    uint32_t lo, hi;
+    uint32_t lo = 0, hi = 0; /* both asm paths overwrite both outputs */
     if (LIKELY(g_cpu.has_rdtscp)) {
         uint32_t aux;
         __asm__ volatile("rdtscp\n\tlfence" : "=a"(lo), "=d"(hi), "=c"(aux) :: "memory");
@@ -916,23 +916,19 @@ static void probe_cpu_topology(void) {
     qsort(entries, (size_t)n_allowed, sizeof(TopoCpuEntry), cmp_topo_entry);
 
     int out = (n_allowed < KRONOS_MAX_CORES) ? n_allowed : KRONOS_MAX_CORES;
-    int pkgs[KRONOS_MAX_CORES], numas[KRONOS_MAX_CORES], l3s[KRONOS_MAX_CORES];
     for (int i = 0; i < out; i++) {
         g_cpu.ordered_cpus[i]     = entries[i].cpu;
         g_cpu.ordered_is_ecore[i] = entries[i].is_ecore;
         g_cpu.ordered_pkg[i]      = entries[i].pkg;
         g_cpu.ordered_numa[i]     = entries[i].numa;
         g_cpu.ordered_l3[i]       = entries[i].l3_dom;
-        pkgs[i]  = entries[i].pkg;
-        numas[i] = entries[i].numa;
-        l3s[i]   = entries[i].l3_dom;
     }
     g_cpu.avail_cpus     = out;
     g_cpu.phys_cores     = (total_phys > 0) ? total_phys : out;
     g_cpu.p_cores        = has_pcore_map ? total_p : g_cpu.phys_cores;
-    g_cpu.num_packages   = count_distinct_ints(pkgs, out);
-    g_cpu.num_numa_nodes = count_distinct_ints(numas, out);
-    g_cpu.num_l3_domains = count_distinct_ints(l3s, out);
+    g_cpu.num_packages   = count_distinct_ints(g_cpu.ordered_pkg, out);
+    g_cpu.num_numa_nodes = count_distinct_ints(g_cpu.ordered_numa, out);
+    g_cpu.num_l3_domains = count_distinct_ints(g_cpu.ordered_l3, out);
 
     free(entries);
     free(seen_owner);
@@ -9130,7 +9126,7 @@ static GemmTuning kronos_autotune_gemm(const GemmKernelDesc *kd) {
 }
 
 typedef struct {
-    uint8_t             *buf;
+    float               *buf; /* FP32 panels; mapping capacity remains in bytes */
     size_t               cap;
     KronosDissemBarrier *global_bar;
     KronosDissemBarrier *group_bar;
@@ -9139,7 +9135,7 @@ typedef struct {
 static void gemm_ws_ensure(GemmWorkspace *ws, size_t total_bytes) {
     if (total_bytes > ws->cap) {
         if (ws->buf) (void)munmap(ws->buf, ws->cap);
-        ws->buf = (uint8_t *)xmmap_huge_aligned(total_bytes, &ws->cap);
+        ws->buf = xmmap_huge_aligned(total_bytes, &ws->cap);
     }
     if (!ws->global_bar) {
         ws->global_bar = (KronosDissemBarrier *)xaligned_alloc(64, sizeof(KronosDissemBarrier));
@@ -9168,19 +9164,19 @@ typedef struct {
     const float          *A;
     const float          *B;
     float                *C;
-    uint8_t              *bp_base;
-    size_t                bp_stride_bytes;
-    uint8_t              *ap_base;
-    size_t                ap_group_bytes;
+    float                *bp_base;
+    size_t                bp_stride_elems;
+    float                *ap_base;
+    size_t                ap_group_elems;
     const GemmKernelDesc *kd;
     KronosDissemBarrier  *global_bar;
     KronosDissemBarrier  *group_bar;
-    KronosLatch          *done_latch;
 } GemmSharedCtx;
 
 typedef struct {
     int                  tid;
     const GemmSharedCtx *s;
+    KronosLatch         *done;
 } GemmWorkerArg;
 
 static inline uint64_t gemm_pack_edge_ctrl(int64_t beta_mode, int mr, int nr) {
@@ -9203,7 +9199,7 @@ static void gemm_persistent_worker_fiber(void *arg) {
                 for (int c = 0; c < s->N; c++) crow[c] *= s->beta;
             }
         }
-        latch_done(s->done_latch);
+        latch_done(wa->done);
         return;
     }
 
@@ -9225,7 +9221,7 @@ static void gemm_persistent_worker_fiber(void *arg) {
             int kc = (s->kc_step <= s->K - pc) ? s->kc_step : s->K - pc;
             int64_t beta_mode = (pc > 0) ? 1 : ((s->beta == 0.0f) ? 0 : ((s->beta == 1.0f) ? 1 : 2));
 
-            float *Bp_cur = (float *)(s->bp_base + (size_t)(step_b & 1) * s->bp_stride_bytes);
+            float *Bp_cur = s->bp_base + (size_t)(step_b & 1u) * s->bp_stride_elems;
             step_b++;
 
             if (total_nr_panels >= P) {
@@ -9282,8 +9278,8 @@ static void gemm_persistent_worker_fiber(void *arg) {
                 int mc     = g_cnt * MR;
                 if (mc > s->M - ic) mc = s->M - ic;
 
-                size_t bank_off = (s->p_n > 1) ? ((size_t)(wave_idx & 1) * (size_t)s->p_m * s->ap_group_bytes) : 0u;
-                float *Ap_grp   = (float *)(s->ap_base + bank_off + (size_t)my_mi * s->ap_group_bytes);
+                size_t bank_off = (s->p_n > 1) ? ((size_t)(wave_idx & 1) * (size_t)s->p_m * s->ap_group_elems) : 0u;
+                float *Ap_grp   = s->ap_base + bank_off + (size_t)my_mi * s->ap_group_elems;
 
                 if (s->p_n == 1) {
                     if (mc > 0) {
@@ -9365,7 +9361,7 @@ static void gemm_persistent_worker_fiber(void *arg) {
         jc += nc;
     }
 
-    latch_done(s->done_latch);
+    latch_done(wa->done);
 }
 
 static int ceil_div_positive(int n, int d) { return 1 + (n - 1) / d; }
@@ -9375,12 +9371,11 @@ static int gemm_worker_count(int m, int n, const GemmKernelDesc *kd) {
     return tiles < g_kern.num_cores ? (int)tiles : g_kern.num_cores;
 }
 
-static void gemm_run_workers(GemmSharedCtx *s) {
+static void gemm_run_workers(const GemmSharedCtx *s) {
     KronosLatch done;
     GemmWorkerArg args[KRONOS_MAX_CORES];
     latch_init(&done, (uint32_t)s->P);
-    s->done_latch = &done;
-    for (int i = 0; i < s->P; ++i) args[i] = (GemmWorkerArg){ i, s };
+    for (int i = 0; i < s->P; ++i) args[i] = (GemmWorkerArg){ i, s, &done };
     kronos_spawn_batch_pinned(gemm_persistent_worker_fiber, args, sizeof(args[0]), s->P, 0);
     latch_wait(&done);
 }
@@ -9495,9 +9490,9 @@ static void kronos_sgemm_tn(int transA, int transB, int M, int N, int K, float a
         .B               = B,
         .C               = C,
         .bp_base         = ws->buf,
-        .bp_stride_bytes = bp_stride,
-        .ap_base         = ws->buf + ap_offset,
-        .ap_group_bytes  = ap_group_bytes,
+        .bp_stride_elems = bp_stride / sizeof(float),
+        .ap_base         = ws->buf + ap_offset / sizeof(float),
+        .ap_group_elems  = ap_group_bytes / sizeof(float),
         .kd              = kd,
         .global_bar      = ws->global_bar,
         .group_bar       = ws->group_bar
@@ -9512,7 +9507,7 @@ static void kronos_sgemm_ex(int M, int N, int K, float alpha,
 }
 
 /* ============================================================================
- *  9. 5-STAGE EXHAUSTIVE KERNEL VERIFICATION, ADVERSARIAL STRESS & TELEMETRY
+ *  9. SIX-STAGE RUNTIME VERIFICATION, STRESS & TELEMETRY
  * ============================================================================ */
 
 static inline float f_abs(float x) { return x < 0.0f ? -x : x; }
@@ -10868,8 +10863,8 @@ static void run_stage4_gemm(int dim, const char *req_kernel) {
     float *C = (float *)xmmap_huge_aligned((size_t)M * (size_t)N * sizeof(float), &c_map);
 
     int P = gemm_worker_count(M, N, kd);
-    pid_t   worker_tids[KRONOS_MAX_CORES];
-    uint8_t worker_ecore[KRONOS_MAX_CORES];
+    pid_t   worker_tids[KRONOS_MAX_CORES] = {0};
+    uint8_t worker_ecore[KRONOS_MAX_CORES] = {0};
     for (int i = 0; i < P; i++) {
         worker_tids[i]  = g_kern.workers[i].linux_tid;
         worker_ecore[i] = g_kern.workers[i].is_ecore;
