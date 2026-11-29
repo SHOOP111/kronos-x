@@ -235,6 +235,9 @@ jobs:
 
       - name: Run cppcheck
         run: |
-          # Use Clang's GNU-C front end: the built-in cppcheck parser stops at
-          # the x86 fixed-register syscall operands before reaching the reactor.
-          cppcheck --clang=clang --enable=warning,performance,portability --std=c11 --suppress=missingIncludeSystem --inline-suppr kernel.c
+          # The analyzer checks C flow, not machine-register bindings or basic
+          # file-scope assembler. Extended inline asm still has its operands;
+          # the real GCC/Clang builds above receive no such preprocessor define.
+          cppcheck --enable=warning,performance,portability --std=c11 --platform=unix64 \
+            -D__linux__ -D__x86_64__ -D__LP64__ '-D__asm__(x)=' \
+            --suppress=missingIncludeSystem --inline-suppr --error-exitcode=1 kernel.c
