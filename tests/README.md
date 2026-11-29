@@ -5,7 +5,7 @@
 `runtime_regressions.h` adds cases that do not need the clock, or a lucky scheduler interleaving, to reach the boundary under examination:
 
 - A continuously hot local LIFO queue across 61-hop fairness turns; Intel AND/CMP-zero/Jcc layout offsets for low/high registers, short and long branches, and metered backedges.
-- Single-worker deque pops from both ends over cursor wrap, and stack-pool batch transfers checked against actual list lengths and retained batch-stack ownership after nested submissions.
+- Exactly one claimant for the last shared-deque item with an owner and a real pthread thief: owner-first, thief-first and concurrent rounds across counter rollover. Single-worker deque pops from both ends over cursor wrap, and stack-pool batch transfers checked against actual list lengths and retained batch-stack ownership after nested submissions.
 - Private queues filled to capacity with counters near `INT64_MAX` and `UINT64_MAX`; actual global-ring spill and FIFO drain.
 - Channel cursor rollover, full/closed return values, and both sides of the wake hand-off after an out-of-order ring publication.
 - A private 180-entry timer heap grown before the timer controller starts, checked against an independently ordered list. Real fiber sleeps are checked separately for early wakeups.

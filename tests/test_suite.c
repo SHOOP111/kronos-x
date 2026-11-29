@@ -1064,6 +1064,7 @@ int main(int argc, char **argv) {
     t_report(fp_ok, "probe_preserves_controller_fp", "non-default rounding and sticky flags");
     if (req_cores <= 0) req_cores = g_cpu.avail_cpus;
     test_cache_topology();
+    test_last_item_claim();
     test_pinned_fifo_batches();
     test_61_dispatch_fairness();
     test_and_jcc_layout();

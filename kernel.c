@@ -3093,6 +3093,15 @@ static KronosFiber *deque_pop(ChaseLevDeque *d) {
     uint64_t b0 = atomic_load_explicit(&d->bottom, memory_order_relaxed);
     uint64_t t0 = atomic_load_explicit(&d->top, memory_order_relaxed);
     if ((int64_t)(b0 - t0) <= 0) return NULL;
+    if (b0 - t0 == 1u) {
+        /* Both ends name the same slot and only this owner changes bottom.
+         * Compete at top exactly once, just like a thief: on success top
+         * equals the unchanged bottom; on failure the thief took the item.
+         * No temporary bottom decrement, StoreLoad fence or repair store. */
+        KronosFiber *last = atomic_load_explicit(&d->buf[t0 & KRONOS_DEQUE_MASK], memory_order_relaxed);
+        return atomic_compare_exchange_strong_explicit(&d->top, &t0, b0,
+                   memory_order_seq_cst, memory_order_relaxed) ? last : NULL;
+    }
 
     uint64_t b = b0 - 1;
     atomic_store_explicit(&d->bottom, b, memory_order_relaxed);
@@ -5719,7 +5728,8 @@ static inline void dissem_wait_group(KronosDissemBarrier *b, int group_base,
     }
 }
 
-/* Linearizable, Concurrent-Close-Safe, Tickless-External Vyukov MPMC Channel */
+/* Concurrent-close-safe, tickless-external Vyukov MPMC channel. A try can
+ * report would-block behind a pending reservation, not a global size sample. */
 #define KRONOS_CHAN_CAP        256
 #define KRONOS_CHAN_MASK       (KRONOS_CHAN_CAP - 1u)
 #define KRONOS_CHAN_CLOSED_BIT (UINT64_C(1) << 63)

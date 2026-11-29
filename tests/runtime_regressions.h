@@ -293,6 +293,58 @@ static void test_vnni_long_accumulation(void) {
     t_report(ok, "long_vnni", "positive and negative sums beyond int32 lanes, up to 32769 blocks");
 }
 
+enum { LAST_ITEM_ROUNDS = 300 };
+typedef struct {
+    ChaseLevDeque deque;
+    pthread_barrier_t phase;
+    KronosFiber *stolen;
+} LastItemRace;
+
+static void deque_race_phase(LastItemRace *a) {
+    int rc = pthread_barrier_wait(&a->phase);
+    if (rc != PTHREAD_BARRIER_SERIAL_THREAD) check_pthread(rc, "deque phase");
+}
+
+static void *deque_race_thief(void *arg) {
+    LastItemRace *a = arg;
+    for (int i = 0; i < LAST_ITEM_ROUNDS; ++i) {
+        deque_race_phase(a);
+        a->stolen = NULL;
+        if (i % 3 != 0) (void)deque_steal_ex(&a->deque, &a->stolen);
+        deque_race_phase(a);
+        if (i % 3 == 0) (void)deque_steal_ex(&a->deque, &a->stolen);
+        deque_race_phase(a);
+    }
+    return NULL;
+}
+
+static void test_last_item_claim(void) {
+    LastItemRace a = {0};
+    KronosFiber items[2] = {0};
+    deque_init(&a.deque);
+    atomic_store(&a.deque.top, UINT64_MAX - LAST_ITEM_ROUNDS/2);
+    atomic_store(&a.deque.bottom, UINT64_MAX - LAST_ITEM_ROUNDS/2);
+    check_pthread(pthread_barrier_init(&a.phase, NULL, 2), "deque barrier init");
+    pthread_t t;
+    check_pthread(pthread_create(&t, NULL, deque_race_thief, &a), "create thief");
+    int ok = 1, owner_wins = 0;
+    for (int i = 0; i < LAST_ITEM_ROUNDS; ++i) {
+        KronosFiber *want = &items[i & 1], *mine = NULL;
+        if (!deque_push(&a.deque, want)) ok = 0;
+        deque_race_phase(&a);
+        if (i % 3 != 1) mine = deque_pop(&a.deque);
+        deque_race_phase(&a);
+        if (i % 3 == 1) mine = deque_pop(&a.deque);
+        deque_race_phase(&a);
+        if (!((mine == want && !a.stolen) || (!mine && a.stolen == want)) || deque_approx_size(&a.deque)) ok = 0;
+        owner_wins += mine != NULL;
+    }
+    check_pthread(pthread_join(t, NULL), "join thief");
+    check_pthread(pthread_barrier_destroy(&a.phase), "deque barrier destroy");
+    t_report(ok && owner_wins >= LAST_ITEM_ROUNDS/3 && owner_wins <= 2*LAST_ITEM_ROUNDS/3,
+             "last_item_owner_vs_thief", "owner-first, thief-first and competing CAS over rollover; owner won %d/%d", owner_wins, LAST_ITEM_ROUNDS);
+}
+
 static void test_pinned_fifo_batches(void) {
     PinnedQueue q;
     KronosFiber f[6] = {0};
