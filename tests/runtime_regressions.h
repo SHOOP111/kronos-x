@@ -26,6 +26,15 @@ static void test_61_dispatch_fairness(void) {
     w->io.pending = 1;
     w->dispatch_ticks = KRONOS_FAIR_INTERVAL - 1u;
     bool io_turn = !worker_take_ready(w, false);
+    /* Same setup, now with a single owner straddling uint64 rollover. */
+    int prior_workers = g_kern.num_cores;
+    g_kern.num_cores = 1;
+    atomic_store(&w->deque.top, UINT64_MAX-1u); atomic_store(&w->deque.bottom, UINT64_MAX-1u);
+    int single_ok = deque_push(&w->deque, f) && deque_push(&w->deque, f+1) && deque_push(&w->deque, f+2) &&
+                    worker_take_local(w, false) == f+2 && worker_take_local(w, true) == f &&
+                    worker_take_local(w, false) == f+1 && !worker_take_local(w, true) && !worker_take_local(w, false);
+    g_kern.num_cores = prior_workers;
+    t_report(single_ok, "single_worker_deque_endpoints", "alternate newest and oldest over cursor wrap");
     free(w);
     t_report(seen == 7u && first_shared == 61u && io_turn, "61_hop_fairness_and_io_turn",
              "oldest/inbox/global=%u first_shared=%u io_turn=%d", seen, first_shared, io_turn);
@@ -177,7 +186,14 @@ static void test_channel_rollover_and_baton(void) {
     atomic_store(&ch.send_waiters, 2u);
     if (chan_try_send_core(&ch, 31, &wake) != 1 || !(wake & CHAN_WAKE_SEND)) ok = 0;
     if (chan_try_send_core(&ch, 32, &wake) != 1 || (wake & CHAN_WAKE_SEND)) ok = 0;
-    t_report(ok, "channel_rollover_close_and_wake_baton", "FIFO drain and same-side wake after out-of-order completion");
+    chan_init(&ch);
+    atomic_store(&ch.enq_pos, 1u); /* close is sequenced after a sender reserved slot zero */
+    chan_close(&ch);
+    if (chan_try_recv(&ch, &out) != 0) ok = 0;
+    first->val = 47;
+    atomic_store_explicit(&first->seq, 1u, memory_order_release);
+    if (chan_try_recv(&ch, &out) != 1 || out != 47 || chan_try_recv(&ch, &out) != -1) ok = 0;
+    t_report(ok, "channel_rollover_close_and_wake_baton", "FIFO drain, reserved head at close, and same-side wake");
 }
 
 typedef struct {
@@ -275,6 +291,233 @@ static void test_vnni_long_accumulation(void) {
     }
     free(a); free(b);
     t_report(ok, "long_vnni", "positive and negative sums beyond int32 lanes, up to 32769 blocks");
+}
+
+enum { LAST_ITEM_ROUNDS = 300 };
+typedef struct {
+    ChaseLevDeque deque;
+    pthread_barrier_t phase;
+    KronosFiber *stolen;
+} LastItemRace;
+
+static void deque_race_phase(LastItemRace *a) {
+    int rc = pthread_barrier_wait(&a->phase);
+    if (rc != PTHREAD_BARRIER_SERIAL_THREAD) check_pthread(rc, "deque phase");
+}
+
+static void *deque_race_thief(void *arg) {
+    LastItemRace *a = arg;
+    for (int i = 0; i < LAST_ITEM_ROUNDS; ++i) {
+        deque_race_phase(a);
+        a->stolen = NULL;
+        if (i % 3 != 0) (void)deque_steal_ex(&a->deque, &a->stolen);
+        deque_race_phase(a);
+        if (i % 3 == 0) (void)deque_steal_ex(&a->deque, &a->stolen);
+        deque_race_phase(a);
+    }
+    return NULL;
+}
+
+static void test_last_item_claim(void) {
+    LastItemRace a = {0};
+    KronosFiber items[2] = {0};
+    deque_init(&a.deque);
+    atomic_store(&a.deque.top, UINT64_MAX - LAST_ITEM_ROUNDS/2);
+    atomic_store(&a.deque.bottom, UINT64_MAX - LAST_ITEM_ROUNDS/2);
+    check_pthread(pthread_barrier_init(&a.phase, NULL, 2), "deque barrier init");
+    pthread_t t;
+    check_pthread(pthread_create(&t, NULL, deque_race_thief, &a), "create thief");
+    int ok = 1, owner_wins = 0;
+    for (int i = 0; i < LAST_ITEM_ROUNDS; ++i) {
+        KronosFiber *want = &items[i & 1], *mine = NULL;
+        if (!deque_push(&a.deque, want)) ok = 0;
+        deque_race_phase(&a);
+        if (i % 3 != 1) mine = deque_pop(&a.deque);
+        deque_race_phase(&a);
+        if (i % 3 == 1) mine = deque_pop(&a.deque);
+        deque_race_phase(&a);
+        if (!((mine == want && !a.stolen) || (!mine && a.stolen == want)) || deque_approx_size(&a.deque)) ok = 0;
+        owner_wins += mine != NULL;
+    }
+    check_pthread(pthread_join(t, NULL), "join thief");
+    check_pthread(pthread_barrier_destroy(&a.phase), "deque barrier destroy");
+    t_report(ok && owner_wins >= LAST_ITEM_ROUNDS/3 && owner_wins <= 2*LAST_ITEM_ROUNDS/3,
+             "last_item_owner_vs_thief", "owner-first, thief-first and competing CAS over rollover; owner won %d/%d", owner_wins, LAST_ITEM_ROUNDS);
+}
+
+static void test_pinned_fifo_batches(void) {
+    PinnedQueue q;
+    KronosFiber f[6] = {0};
+    pinned_q_init(&q);
+    pinned_q_push_local(&q, f);
+    pinned_q_push(&q, f+1); pinned_q_push(&q, f+2);
+    pinned_q_push_local(&q, f+3); /* harvest both older remote entries */
+    pinned_q_push(&q, f+4);
+    int ok = pinned_q_pop_nopreempt(&q) == f;
+    pinned_q_push_local(&q, f+5);
+    for (int i = 1; i < 6; ++i) {
+        if (!pinned_q_has_item(&q) || pinned_q_pop_nopreempt(&q) != f+i || f[i].next_waiter) ok = 0;
+    }
+    t_report(ok && !pinned_q_has_item(&q) && !pinned_q_pop_nopreempt(&q), "pinned_local_remote_fifo",
+             "two remote batches interspersed with owner pushes and pops");
+}
+
+static _Atomic unsigned batch_nulls;
+static void count_batch_arg(void *arg) {
+    atomic_fetch_add_explicit(arg ? (_Atomic unsigned *)arg : &batch_nulls, 1, memory_order_relaxed);
+}
+
+static void test_batch_arguments(void) {
+    _Atomic unsigned shared = 0;
+    kronos_spawn_batch(NULL, NULL, SIZE_MAX, 0, 0);
+    kronos_spawn_batch(count_batch_arg, NULL, 0, 7, 0);
+    kronos_spawn_batch_pinned(count_batch_arg, NULL, 32, 5, 0);
+    kronos_spawn_batch(count_batch_arg, &shared, 0, 3, 0);
+    kronos_quiesce_in_flight();
+    t_report(atomic_load(&batch_nulls) == 12 && atomic_load(&shared) == 3,
+             "batch_null_and_shared_arguments", "empty, NULL with/without stride, repeated non-NULL argument");
+}
+
+static void pool_batch_parent(void *arg) {
+    kronos_spawn_batch_pinned(count_batch_arg, arg, 0, 4 * KRONOS_LOCAL_POOL_MAX, 0);
+}
+
+static void test_pool_transfers(void) {
+    _Atomic unsigned ran = 0;
+    kronos_spawn_batch_pinned(pool_batch_parent, &ran, 0, g_kern.num_cores, 0);
+    kronos_quiesce_in_flight(); /* no owners will mutate the pool snapshots */
+    int ok = atomic_load(&ran) == (unsigned)(4 * KRONOS_LOCAL_POOL_MAX * g_kern.num_cores);
+    int batch = 0;
+    for (int i = -1; i < g_kern.num_cores; ++i) {
+        KronosWorker *w = i < 0 ? NULL : &g_kern.workers[i];
+        int expected = w ? w->local_pool_count : atomic_load(&g_kern.pool_count);
+        KronosFiber *f = w ? w->local_pool_head : g_kern.pool_head;
+        int n = 0;
+        while (f && n < expected) { batch += f->from_batch; f = f->next_waiter; ++n; }
+        if (f || n != expected) ok = 0;
+    }
+    t_report(ok && batch == atomic_load(&g_kern.batch_stacks_allocated), "stack_pool_batch_transfers",
+             "checked global/local list lengths and all %d retained batch stacks after nested spawn", batch);
+}
+
+typedef struct { KronosDissemBarrier bar; KronosLatch done; int fd[2], read_ok, write_ok; } IoBarrier;
+
+static void io_barrier_reader(void *arg) {
+    IoBarrier *a = arg;
+    char b = 0;
+    a->read_ok = kronos_async_read(a->fd[0], &b, 1) == 1 && b == 'K';
+    uint32_t epoch = 0;
+    dissem_wait_group(&a->bar, 0, 0, 2, &epoch);
+    latch_done(&a->done);
+}
+
+static void io_barrier_writer(void *arg) {
+    IoBarrier *a = arg;
+    int pending = kronos_self()->io.pending != 0;
+    a->write_ok = send(a->fd[1], "K", 1, MSG_NOSIGNAL) == 1 && pending;
+    (void)shutdown(a->fd[1], SHUT_WR);
+    uint32_t epoch = 0;
+    /* No other worker can poll this reactor or run either participant. */
+    dissem_wait_group(&a->bar, 0, 1, 2, &epoch);
+    latch_done(&a->done);
+}
+
+static void test_barrier_io_progress(void) {
+    IoBarrier a = {0};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, a.fd)) { perror("socketpair"); exit(1); }
+    dissem_init(&a.bar, 2); latch_init(&a.done, 2);
+    kronos_enqueue_fiber(kronos_prepare_fiber(io_barrier_reader, &a, 0, 0));
+    kronos_enqueue_fiber(kronos_prepare_fiber(io_barrier_writer, &a, 0, 0));
+    latch_wait(&a.done);
+    char ignored;
+    bool outside = kronos_async_read(a.fd[0], &ignored, 1) == -1 && errno == EPERM;
+    close(a.fd[0]); close(a.fd[1]);
+    t_report(a.read_ok && a.write_ok && outside, "barrier_drives_owner_reactor",
+             "pending read, nonpreemptible barrier peers on worker 0, outside-fiber rejection");
+}
+
+static void test_jit_demand_and_snapshot(void) {
+    const KBpfInsn p[] = {
+        {.op=KOP_MOV_IMM,.dst=4,.imm32=3}, {.op=KOP_ADD_REG,.dst=6,.src=7}, {.op=KOP_XOR_REG,.dst=7,.src=6},
+        {.op=KOP_SUB_IMM,.dst=4,.imm32=1}, {.op=KOP_CMP_IMM,.dst=4}, {.op=KOP_JNE,.imm32=1},
+        {.op=KOP_MOV_REG,.dst=0,.src=1}, {.op=KOP_RET},
+        {.op=KOP_JMP,.imm32=0} /* unreachable and must not add an emitted backedge */
+    };
+    KBpfAnalysis an;
+    KBpfCompiled c;
+    int ok = kbpf_verify(p, 9, KBPF_CAP_BOUNDED_LOOP, NULL, 0, &an) == 0 && an.backedges == 1 &&
+             an.dead[1] && an.dead[2] && !an.dead[3] && !(an.prologue_zero_mask & 0xc0u);
+    if (kbpf_jit_compile(p, 9, KBPF_CAP_BOUNDED_LOOP, &c, NULL, 0) == 0) {
+        ok &= kbpf_call_jit(c.fn, 37, 0, 0) == 37 && c.dce_elided == 2;
+        kbpf_jit_free(&c);
+    } else ok = 0;
+    /* One legal data store to a caller-owned immediate. The current call
+     * must see its original literal; only a subsequent call sees the edit. */
+    KBpfInsn data[] = {{.op=KOP_STORE64,.dst=2,.src=1,.idx=0}, {.op=KOP_MOV_IMM64,.dst=0,.imm64=37}, {.op=KOP_RET}};
+    uint32_t caps = KBPF_CAP_MEM_BOUNDED | KBPF_CAP_MEM_WR;
+    ok &= kbpf_exec_interp_ex(data, 3, caps, (uintptr_t)&data[1].imm64, 73, 8) == 37;
+    ok &= data[1].imm64 == 73 && kbpf_exec_interp_ex(data, 3, caps, 0, 0, 0) == 73;
+    t_report(ok, "jit_dead_recurrence_and_interp_snapshot", "observable control retained; stable checked instructions");
+}
+
+static void test_empty_microkernels(void) {
+    const GemmKernelDesc *kernels[] = {&g_gemm_scalar, &g_gemm_avx2, &g_gemm_avx512, &g_gemm_avx512_9x48};
+    float c[GEMM_MAX_NR * GEMM_MAX_MR], before[GEMM_MAX_NR * GEMM_MAX_MR];
+    for (size_t i = 0; i < sizeof(c)/sizeof(*c); ++i) c[i] = -0.0f;
+    memcpy(before, c, sizeof(c));
+    for (size_t i = 0; i < sizeof(kernels)/sizeof(*kernels); ++i) {
+        const GemmKernelDesc *kd = kernels[i];
+        if (kd->isa_tier == 2 && !g_cpu.has_avx512f) continue;
+        if (kd->isa_tier == 1 && !(g_cpu.has_avx2 && g_cpu.has_fma)) continue;
+        kd->ukernel(0, NULL, NULL, c, GEMM_MAX_NR*4, 1, 1.0f);
+        if (kd->edge_ukernel) kd->edge_ukernel(0, NULL, NULL, c, GEMM_MAX_NR*4, gemm_pack_edge_ctrl(1, 3, 7), 1.0f);
+    }
+    if (g_cpu.has_avx) kronos_pack_a_mr6_avx2_8k(-8, NULL, 0, NULL, 0, 1.0f);
+    if (g_cpu.has_avx512f) {
+        kronos_pack_a_mr14_avx512_16k(-16, NULL, 0, NULL, 0, 1.0f);
+        kronos_pack_a_mr9_avx512_16k(-16, NULL, 0, NULL, 0, 1.0f);
+    }
+    t_report(!memcmp(c, before, sizeof(c)), "empty_microkernels_preserve_signed_zero", "no-op beta=1; nonpositive pack lengths");
+}
+
+static void test_cache_topology(void) {
+    char tmp[] = "/tmp/kronos-cache-XXXXXX";
+    if (!mkdtemp(tmp)) { perror("mkdtemp"); exit(1); }
+    int dir = open(tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) { perror("open cache fixture"); exit(1); }
+    const char *indices[] = {"index2", "index7", "index9"};
+    const char *keys[] = {"level", "type", "shared_cpu_list"};
+    const char *values[][3] = {{"2", "Instruction", "3"}, {"2", "Unified", "18-19"}, {"3", "Data", "4,8"}};
+    for (int i = 0; i < 3; ++i) {
+        if (mkdirat(dir, indices[i], 0700)) { perror("mkdir cache index"); exit(1); }
+        for (int j = 0; j < 3; ++j) {
+            char path[64]; snprintf(path, sizeof(path), "%s/%s", indices[i], keys[j]);
+            int fd = openat(dir, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            size_t len = strlen(values[i][j]);
+            if (fd < 0 || write(fd, values[i][j], len) != (ssize_t)len || close(fd)) { perror("write cache fixture"); exit(1); }
+        }
+    }
+    int l2, l3;
+    cache_domains_at(tmp, &l2, &l3);
+    int ok = l2 == 18 && l3 == 4;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            char path[64]; snprintf(path, sizeof(path), "%s/%s", indices[i], keys[j]);
+            if (unlinkat(dir, path, 0)) ok = 0;
+        }
+        if (unlinkat(dir, indices[i], AT_REMOVEDIR)) ok = 0;
+    }
+    close(dir);
+    if (rmdir(tmp)) ok = 0;
+    cache_domains_at(tmp, &l2, &l3);
+    ok &= l2 < 0 && l3 < 0;
+    int saved[4], ids[] = {18, 18, 4, -1};
+    memcpy(saved, g_cpu.ordered_l2, sizeof(saved)); memcpy(g_cpu.ordered_l2, ids, sizeof(ids));
+    CpuCoreSample sample = {.l2_bytes=600, .l2_shared=2};
+    ok &= active_l2_bytes(&sample, 0, 3) == 300 && active_l2_bytes(&sample, 2, 3) == 600 &&
+          active_l2_bytes(&sample, 3, 4) == 300;
+    memcpy(g_cpu.ordered_l2, saved, sizeof(saved));
+    t_report(ok, "sysfs_cache_levels_and_active_sharing", "noncanonical indices, instruction-only L2, missing domain");
 }
 
 #endif

@@ -69,7 +69,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && defined(__has_include)
+#if !defined(KRONOS_NO_URING) && defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && defined(__has_include)
 # if __has_include(<linux/io_uring.h>)
 #  include <linux/io_uring.h>
 # endif
@@ -156,6 +156,8 @@ static KronosOutMode g_out_mode     = OUT_PRETTY;
 static _Atomic int   g_failures     = 0;
 static double        g_pause_cycles = 40.0;
 static int           g_has_membar   = 0;
+/* Calibrate once, never divide in a contended lock in a user's FP environment. */
+static struct { int lock_max, latch, barrier, idle_short, idle_long; } g_spins = { 30, 75, 4096, 5, 20 };
 
 #define C_RST   (g_use_color ? "\033[0m"        : "")
 #define C_BOLD  (g_use_color ? "\033[1m"        : "")
@@ -217,6 +219,19 @@ uint32_t g_cpu_xsave_mask_lo_asm KRONOS_ASM_VISIBLE = 0;
 uint64_t g_cpu_xsave_size_asm    KRONOS_ASM_VISIBLE = 512;
 uint32_t g_default_mxcsr_asm     KRONOS_ASM_VISIBLE = 0x1F80u;
 uint16_t g_default_fcw_asm       KRONOS_ASM_VISIBLE = 0x037Fu;
+
+typedef struct { _Alignas(16) unsigned char image[512]; } KronosFpImage;
+
+static inline void fp_enter_default(KronosFpImage *fp) {
+    __asm__ volatile("fxsave64 %0\n\tfninit\n\tldmxcsr %1" : "=m"(*fp) : "m"(g_default_mxcsr_asm)
+                     : "memory", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+}
+
+static inline void fp_restore(const KronosFpImage *fp) {
+    __asm__ volatile("fxrstor64 %0" :: "m"(*fp) : "memory", "st", "st(1)", "st(2)", "st(3)",
+                     "st(4)", "st(5)", "st(6)", "st(7)", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+                     "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
 
 static inline float make_qnan_f32(void) {
     union { uint32_t u; float f; } v = { 0x7FC00000u };
@@ -352,6 +367,7 @@ typedef struct {
     uint32_t max_leaf;
     uint32_t max_ext_leaf;
     int      online_cpus;
+    int      allowed_cpus; /* original affinity; worker candidates may be capped */
     int      avail_cpus;
     int      probed_cpus; /* prefix of ordered_cpus covered by ISA intersection */
     int      phys_cores;
@@ -363,6 +379,7 @@ typedef struct {
     uint8_t  ordered_is_ecore[KRONOS_MAX_CORES];
     int      ordered_pkg[KRONOS_MAX_CORES];
     int      ordered_numa[KRONOS_MAX_CORES];
+    int      ordered_l2[KRONOS_MAX_CORES];
     int      ordered_l3[KRONOS_MAX_CORES];
     int      has_sse42;
     int      has_popcnt;
@@ -403,6 +420,7 @@ typedef struct {
     uint32_t l3_ways;
     uint32_t l3_shared_by;
     double   tsc_ghz;
+    uint64_t tsc_hz; /* integer conversion for scheduling outside calibration */
     double   ns_per_cycle;
     const char *tsc_src;
     int      pmu_available;
@@ -752,11 +770,16 @@ static double calibrate_pause_cycles(void) {
     return cy;
 }
 
+static int spin_budget(double cycles, int lo, int hi) {
+    double n = cycles / g_pause_cycles;
+    return n <= lo ? lo : n >= hi ? hi : (int)n;
+}
+
 typedef struct {
     int     cpu;
     int     numa;
     int     pkg;
-    int     l3_dom;
+    int     l2_dom, l3_dom;
     uint8_t is_smt;
     uint8_t is_ecore;
 } TopoCpuEntry;
@@ -785,6 +808,14 @@ static int count_distinct_ints(const int *vals, int n) {
 
 static cpu_set_t *g_caller_affinity;
 static size_t g_affinity_bytes;
+static pthread_t g_probe_owner;
+
+static void require_probe_owner(const char *operation) {
+    if (!g_caller_affinity || !pthread_equal(pthread_self(), g_probe_owner)) {
+        fprintf(stderr, "[KRONOS] %s requires an active CPU probe on this thread\n", operation);
+        exit(EXIT_FAILURE);
+    }
+}
 
 static cpu_set_t *read_caller_affinity(void) {
     /* getaffinity needs the kernel mask width, not the online CPU count or
@@ -813,6 +844,53 @@ static void pin_probe_cpu(cpu_set_t *mask, int cpu) {
     CPU_ZERO_S(g_affinity_bytes, mask);
     CPU_SET_S((size_t)cpu, g_affinity_bytes, mask);
     set_affinity_checked(mask);
+}
+
+/* sysfs indexN is an enumeration index, not a cache level. The first CPU
+ * in shared_cpu_list is a stable domain key even outside our affinity mask. */
+static void cache_domains_at(const char *dir, int *l2, int *l3) {
+    *l2 = *l3 = -1;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        int idx;
+        char extra, path[256];
+        if (sscanf(de->d_name, "index%d%c", &idx, &extra) != 1 || idx < 0) continue;
+        if (snprintf(path, sizeof(path), "%s/index%d/level", dir, idx) >= (int)sizeof(path)) continue;
+        int level = read_sysfs_first_int(path, -1);
+        if (level != 2 && level != 3) continue;
+        int *domain = level == 2 ? l2 : l3;
+        if (*domain >= 0) continue;
+        if (snprintf(path, sizeof(path), "%s/index%d/type", dir, idx) >= (int)sizeof(path)) continue;
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        int type = fgetc(fp);
+        fclose(fp);
+        if (type != 'D' && type != 'U') continue; /* Data or Unified, not Instruction */
+        if (snprintf(path, sizeof(path), "%s/index%d/shared_cpu_list", dir, idx) >= (int)sizeof(path)) continue;
+        *domain = read_sysfs_first_int(path, -1);
+        if (*l2 >= 0 && *l3 >= 0) break;
+    }
+    closedir(dp);
+}
+
+static uint64_t active_l2_bytes(const CpuCoreSample *s, int slot, int count) {
+    int domain = g_cpu.ordered_l2[slot];
+    unsigned known = 0, unknown = 0;
+    for (int i = 0; i < count; ++i) {
+        if (g_cpu.ordered_l2[i] < 0) ++unknown;
+        else if (g_cpu.ordered_l2[i] == domain) ++known;
+    }
+    /* Prefer observed sharing over CPUID, which can describe a different
+     * topology in a VM. Charge unknown peers conservatively up to its limit. */
+    unsigned peers = known;
+    if (domain < 0) unknown = (unsigned)count;
+    if (s->l2_shared > known) {
+        unsigned room = s->l2_shared - known;
+        peers += unknown < room ? unknown : room;
+    }
+    return s->l2_bytes / (peers ? peers : 1u);
 }
 
 static void probe_cpu_topology(void) {
@@ -892,9 +970,9 @@ static void probe_cpu_topology(void) {
         int pkg = read_sysfs_first_int(path, 0);
         if (pkg < 0) pkg = 0;
 
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu);
-        int l3_dom = read_sysfs_first_int(path, pkg);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache", cpu);
+        int l3_dom;
+        cache_domains_at(path, &entries[i].l2_dom, &l3_dom);
         if (l3_dom < 0) l3_dom = pkg;
 
         int numa = (cpu_to_numa[cpu] >= 0) ? cpu_to_numa[cpu] : pkg;
@@ -921,14 +999,13 @@ static void probe_cpu_topology(void) {
         g_cpu.ordered_is_ecore[i] = entries[i].is_ecore;
         g_cpu.ordered_pkg[i]      = entries[i].pkg;
         g_cpu.ordered_numa[i]     = entries[i].numa;
+        g_cpu.ordered_l2[i]       = entries[i].l2_dom;
         g_cpu.ordered_l3[i]       = entries[i].l3_dom;
     }
+    g_cpu.allowed_cpus   = n_allowed;
     g_cpu.avail_cpus     = out;
     g_cpu.phys_cores     = (total_phys > 0) ? total_phys : out;
     g_cpu.p_cores        = has_pcore_map ? total_p : g_cpu.phys_cores;
-    g_cpu.num_packages   = count_distinct_ints(g_cpu.ordered_pkg, out);
-    g_cpu.num_numa_nodes = count_distinct_ints(g_cpu.ordered_numa, out);
-    g_cpu.num_l3_domains = count_distinct_ints(g_cpu.ordered_l3, out);
 
     free(entries);
     free(seen_owner);
@@ -1084,6 +1161,9 @@ static KronosFmaPeak probe_single_fma_tier(void (*fn)(uint64_t), double flops_pe
 
 static void kronos_probe_silicon(int req_cores) {
     if (g_caller_affinity) { fprintf(stderr, "[KRONOS] CPU probe already active\n"); exit(EXIT_FAILURE); }
+    g_probe_owner = pthread_self();
+    KronosFpImage caller_fp;
+    fp_enter_default(&caller_fp);
     memset(&g_cpu, 0, sizeof(g_cpu));
     probe_cpu_topology();
 
@@ -1093,10 +1173,12 @@ static void kronos_probe_silicon(int req_cores) {
     int eff_cores = (req_cores > 0 && req_cores <= g_cpu.avail_cpus) ? req_cores : g_cpu.avail_cpus;
 
     g_cpu.probed_cpus = eff_cores;
+    g_cpu.num_packages   = count_distinct_ints(g_cpu.ordered_pkg, eff_cores);
+    g_cpu.num_numa_nodes = count_distinct_ints(g_cpu.ordered_numa, eff_cores);
+    g_cpu.num_l3_domains = count_distinct_ints(g_cpu.ordered_l3, eff_cores);
     int max_cpu_id = (int)(g_affinity_bytes * CHAR_BIT);
-    uint8_t *l2_bmap = (uint8_t *)calloc((size_t)max_cpu_id, 1);
     cpu_set_t *pin_aff = CPU_ALLOC((size_t)max_cpu_id);
-    if (!l2_bmap || !pin_aff) { perror("allocate CPU probe masks"); exit(EXIT_FAILURE); }
+    if (!pin_aff) { perror("allocate CPU probe mask"); exit(EXIT_FAILURE); }
     pin_probe_cpu(pin_aff, g_cpu.ordered_cpus[0]);
 
     uint32_t a, b, c, d;
@@ -1111,21 +1193,7 @@ static void kronos_probe_silicon(int req_cores) {
     probe_current_core_sample(&base);
     if (base.hw_core_type == 0x20u) g_cpu.ordered_is_ecore[0] = 1u;
 
-    /* Compute exact active-set L2 sharing for CPU 0 */
-    uint64_t min_l2_eff = base.l2_bytes;
-    {
-        char l2p[160];
-        snprintf(l2p, sizeof(l2p),
-                 "/sys/devices/system/cpu/cpu%d/cache/index2/shared_cpu_list", g_cpu.ordered_cpus[0]);
-        memset(l2_bmap, 0, (size_t)max_cpu_id);
-        int active_sharers = 0;
-        if (parse_sysfs_cpulist(l2p, l2_bmap, max_cpu_id)) {
-            for (int k = 0; k < eff_cores; k++) {
-                if (l2_bmap[g_cpu.ordered_cpus[k]]) active_sharers++;
-            }
-        }
-        if (active_sharers > 1) min_l2_eff = base.l2_bytes / (uint64_t)active_sharers;
-    }
+    uint64_t min_l2_eff = active_l2_bytes(&base, 0, eff_cores);
 
     /* Probe EVERY active worker core (1..eff_cores-1) for airtight ISA & cache intersection! */
     for (int i = 1; i < eff_cores; i++) {
@@ -1174,17 +1242,7 @@ static void kronos_probe_silicon(int req_cores) {
         }
         if (s.line_sz > base.line_sz) base.line_sz = s.line_sz;
 
-        char l2p[160];
-        snprintf(l2p, sizeof(l2p),
-                 "/sys/devices/system/cpu/cpu%d/cache/index2/shared_cpu_list", g_cpu.ordered_cpus[i]);
-        memset(l2_bmap, 0, (size_t)max_cpu_id);
-        int active_sharers = 0;
-        if (parse_sysfs_cpulist(l2p, l2_bmap, max_cpu_id)) {
-            for (int k = 0; k < eff_cores; k++) {
-                if (l2_bmap[g_cpu.ordered_cpus[k]]) active_sharers++;
-            }
-        }
-        uint64_t l2_e = (active_sharers > 1) ? (s.l2_bytes / (uint64_t)active_sharers) : s.l2_bytes;
+        uint64_t l2_e = active_l2_bytes(&s, i, eff_cores);
         if (l2_e < min_l2_eff) min_l2_eff = l2_e;
     }
 
@@ -1292,7 +1350,11 @@ static void kronos_probe_silicon(int req_cores) {
     g_has_membar = 0;
 #ifdef __NR_membarrier
     if (syscall(__NR_membarrier, K_MB_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) {
-        g_has_membar = 1;
+        /* A host policy may allow registration but not the actual command.
+         * Select symmetric fences before any worker can see the fast path. */
+        long rc;
+        do { rc = syscall(__NR_membarrier, K_MB_PRIVATE_EXPEDITED, 0, 0); } while (rc < 0 && errno == EINTR);
+        g_has_membar = rc == 0;
     }
 #endif
 
@@ -1310,8 +1372,14 @@ static void kronos_probe_silicon(int req_cores) {
     }
 
     g_cpu.tsc_ghz      = calibrate_tsc_ghz(&g_cpu.tsc_src);
+    g_cpu.tsc_hz       = (uint64_t)(g_cpu.tsc_ghz * 1e9 + 0.5);
     g_cpu.ns_per_cycle = 1.0 / g_cpu.tsc_ghz;
     g_pause_cycles     = calibrate_pause_cycles();
+    g_spins.lock_max   = spin_budget(1200.0, 2, 32);
+    g_spins.latch      = spin_budget(3000.0, 16, 96);
+    g_spins.barrier    = spin_budget(300000.0, 512, 4096);
+    g_spins.idle_short = spin_budget(200.0 * g_cpu.tsc_ghz, 1, 64);
+    g_spins.idle_long  = spin_budget(800.0 * g_cpu.tsc_ghz, 1, 64);
 
     g_cpu.peak[0] = probe_single_fma_tier(kronos_fma_peak_sse2, 96.0, g_cpu.ordered_is_ecore[0]);
     if (g_cpu.has_avx2 && g_cpu.has_fma)
@@ -1324,7 +1392,7 @@ static void kronos_probe_silicon(int req_cores) {
     for (int i = 0; i < eff_cores; ++i) CPU_SET_S((size_t)g_cpu.ordered_cpus[i], g_affinity_bytes, pin_aff);
     set_affinity_checked(pin_aff);
     CPU_FREE(pin_aff);
-    free(l2_bmap);
+    fp_restore(&caller_fp);
 }
 
 /* ============================================================================
@@ -1459,9 +1527,7 @@ static inline void cspin_lock(KronosCompactSpin *s) {
                atomic_exchange_explicit(&s->locked, 1, memory_order_acquire) == 0)) {
         return;
     }
-    int max_pauses = (int)(1200.0 / g_pause_cycles);
-    if (max_pauses < 2)  max_pauses = 2;
-    if (max_pauses > 32) max_pauses = 32;
+    const int max_pauses = g_spins.lock_max;
 
     int backoff = 1;
     int rounds  = 0;
@@ -1597,6 +1663,7 @@ static const size_t k_slab_sizes[KRONOS_SLAB_CLASSES] = {
 };
 
 static uint8_t g_slab_lut[257];
+static uint16_t g_slab_align_mask[KRONOS_SLAB_CLASSES];
 
 typedef struct SlabMagazine {
     struct SlabMagazine *next;
@@ -1623,11 +1690,9 @@ typedef struct {
 
 struct SlabCoreCache {
     CACHELINE_ALIGN SlabCoreClass classes[KRONOS_SLAB_CLASSES];
-    _Atomic uint64_t fast_allocs;
-    _Atomic uint64_t fast_frees;
+    /* Count slow events, not every allocation and free on the hot path. */
     _Atomic uint64_t mag_swaps;
     _Atomic uint64_t depot_refills;
-    _Atomic uint64_t depot_drains;
 };
 
 typedef struct {
@@ -1766,7 +1831,9 @@ static void kronos_slab_init(void) {
 
     for (int c = 0; c < KRONOS_SLAB_CLASSES; c++) {
         tlock_init(&g_slab.depots[c].lock);
-        g_slab.depots[c].obj_size = k_slab_sizes[c];
+        size_t sz = k_slab_sizes[c];
+        g_slab_align_mask[c] = (uint16_t)((sz & (0u - sz)) - 1u);
+        g_slab.depots[c].obj_size = sz;
         g_slab.depots[c].mag_cap  = (k_slab_sizes[c] <= 512u) ? KRONOS_SLAB_MAG_CAP_SM
                                                               : KRONOS_SLAB_MAG_CAP_LG;
         atomic_init(&g_slab.depots[c].color_cursor, 0u);
@@ -1777,11 +1844,8 @@ static void kronos_slab_init(void) {
             g_slab.cores[core].classes[c].loaded = &g_empty_mag;
             g_slab.cores[core].classes[c].prev   = &g_empty_mag;
         }
-        atomic_init(&g_slab.cores[core].fast_allocs,   0ULL);
-        atomic_init(&g_slab.cores[core].fast_frees,    0ULL);
         atomic_init(&g_slab.cores[core].mag_swaps,     0ULL);
         atomic_init(&g_slab.cores[core].depot_refills, 0ULL);
-        atomic_init(&g_slab.cores[core].depot_drains,  0ULL);
     }
 
     size_t mapped_len = 0;
@@ -1923,9 +1987,7 @@ static void *slab_alloc_slow(SlabCoreCache *cc, int cls) {
         cl->prev   = m;
         m          = cl->loaded;
         stat_inc(&cc->mag_swaps);
-        void *res = m->objs[--m->count];
-        stat_inc(&cc->fast_allocs);
-        return res;
+        return m->objs[--m->count];
     }
 
     SlabMagazine *to_ret = cl->prev;
@@ -1960,9 +2022,7 @@ static void *slab_alloc_slow(SlabCoreCache *cc, int cls) {
 
     cl->loaded = nm;
     stat_inc(&cc->depot_refills);
-    void *res = nm->objs[--nm->count];
-    stat_inc(&cc->fast_allocs);
-    return res;
+    return nm->objs[--nm->count];
 }
 
 static void slab_free_slow(SlabCoreCache *cc, int cls, void *ptr) __attribute__((noinline, cold));
@@ -1975,7 +2035,6 @@ static void slab_free_slow(SlabCoreCache *cc, int cls, void *ptr) {
         m          = cl->loaded;
         stat_inc(&cc->mag_swaps);
         m->objs[m->count++] = ptr;
-        stat_inc(&cc->fast_frees);
         return;
     }
 
@@ -2000,9 +2059,7 @@ static void slab_free_slow(SlabCoreCache *cc, int cls, void *ptr) {
     }
 
     cl->loaded = nm;
-    stat_inc(&cc->depot_drains);
     nm->objs[nm->count++] = ptr;
-    stat_inc(&cc->fast_frees);
 }
 
 static void *kronos_alloc(size_t sz) {
@@ -2028,7 +2085,6 @@ static void *kronos_alloc(size_t sz) {
     SlabMagazine *m = cc->classes[cls].loaded;
     if (LIKELY(m->count > 0)) {
         void *res = m->objs[--m->count];
-        stat_inc(&cc->fast_allocs);
         kronos_preempt_enable();
 #ifdef KRONOS_SLAB_DEBUG
         memset(res, 0xAA, k_slab_sizes[cls]);
@@ -2054,15 +2110,14 @@ static void kronos_free(void *ptr, size_t sz) {
         return;
     }
 
-    size_t obj_sz    = k_slab_sizes[cls];
-    size_t nat_align = obj_sz & (~obj_sz + 1u);
-    if (UNLIKELY(((uintptr_t)ptr & (nat_align - 1u)) != 0)) {
+    size_t mask = g_slab_align_mask[cls];
+    if (UNLIKELY(((uintptr_t)ptr & mask) != 0)) {
         fprintf(stderr, "[KRONOS] Fatal: kronos_free(%p, %zu) violates class-%d align %zu\n",
-                ptr, sz, cls, nat_align);
+                ptr, sz, cls, mask + 1u);
         abort();
     }
 #ifdef KRONOS_SLAB_DEBUG
-    memset(ptr, 0xDE, obj_sz);
+    memset(ptr, 0xDE, k_slab_sizes[cls]);
 #endif
 
     kronos_preempt_disable();
@@ -2076,7 +2131,6 @@ static void kronos_free(void *ptr, size_t sz) {
     SlabMagazine *m = cc->classes[cls].loaded;
     if (LIKELY(m->count < m->cap)) {
         m->objs[m->count++] = ptr;
-        stat_inc(&cc->fast_frees);
         kronos_preempt_enable();
         return;
     }
@@ -3039,6 +3093,15 @@ static KronosFiber *deque_pop(ChaseLevDeque *d) {
     uint64_t b0 = atomic_load_explicit(&d->bottom, memory_order_relaxed);
     uint64_t t0 = atomic_load_explicit(&d->top, memory_order_relaxed);
     if ((int64_t)(b0 - t0) <= 0) return NULL;
+    if (b0 - t0 == 1u) {
+        /* Both ends name the same slot and only this owner changes bottom.
+         * Compete at top exactly once, just like a thief: on success top
+         * equals the unchanged bottom; on failure the thief took the item.
+         * No temporary bottom decrement, StoreLoad fence or repair store. */
+        KronosFiber *last = atomic_load_explicit(&d->buf[t0 & KRONOS_DEQUE_MASK], memory_order_relaxed);
+        return atomic_compare_exchange_strong_explicit(&d->top, &t0, b0,
+                   memory_order_seq_cst, memory_order_relaxed) ? last : NULL;
+    }
 
     uint64_t b = b0 - 1;
     atomic_store_explicit(&d->bottom, b, memory_order_relaxed);
@@ -3164,53 +3227,68 @@ static inline bool inbox_has_item(const WorkerInbox *in) {
     return atomic_load_explicit(&in->slots[inbox_slot_idx(h)].seq, memory_order_acquire) == h + 1u;
 }
 
-/* Non-stealable per-worker pinned MPSC queue (guarantees 100% NUMA/L3-CCD affinity) */
+/* Remote producers publish to a locked FIFO. Only the owning worker (or
+ * teardown after join) accesses the ready FIFO. Import in batches so local
+ * yields, completions and preemptions don't take a lock to hand off a fiber. */
 typedef struct {
     CACHELINE_ALIGN KronosCompactSpin lock;
     _Atomic bool                      nonempty;
     KronosFiber                      *head;
     KronosFiber                      *tail;
+    CACHELINE_ALIGN KronosFiber      *ready_head;
+    KronosFiber                      *ready_tail;
 } PinnedQueue;
 
 static void pinned_q_init(PinnedQueue *q) {
     cspin_init(&q->lock);
     atomic_init(&q->nonempty, false);
-    q->head = q->tail = NULL;
+    q->head = q->tail = q->ready_head = q->ready_tail = NULL;
 }
 
-static void pinned_q_push_nopreempt(PinnedQueue *q, KronosFiber *f) {
+static void pinned_q_push(PinnedQueue *q, KronosFiber *f) {
+    kronos_preempt_disable();
     f->next_waiter = NULL;
     cspin_lock(&q->lock);
     if (q->tail) { q->tail->next_waiter = f; q->tail = f; }
     else         { q->head = q->tail = f; }
     atomic_store_explicit(&q->nonempty, true, memory_order_release);
     cspin_unlock(&q->lock);
-}
-
-static void pinned_q_push(PinnedQueue *q, KronosFiber *f) {
-    kronos_preempt_disable();
-    pinned_q_push_nopreempt(q, f);
     kronos_preempt_enable();
 }
 
-static KronosFiber *pinned_q_pop_nopreempt(PinnedQueue *q) {
-    if (LIKELY(!atomic_load_explicit(&q->nonempty, memory_order_acquire))) return NULL;
+static inline void pinned_q_import(PinnedQueue *q) {
+    if (LIKELY(!atomic_load_explicit(&q->nonempty, memory_order_acquire))) return;
     cspin_lock(&q->lock);
-    KronosFiber *f = q->head;
+    /* Sole consumer: nobody else can have removed the observed batch. */
+    KronosFiber *first = q->head, *last = q->tail;
+    q->head = q->tail = NULL;
+    atomic_store_explicit(&q->nonempty, false, memory_order_relaxed);
+    cspin_unlock(&q->lock);
+    if (q->ready_tail) q->ready_tail->next_waiter = first; else q->ready_head = first;
+    q->ready_tail = last;
+}
+
+static inline void pinned_q_push_local(PinnedQueue *q, KronosFiber *f) {
+    pinned_q_import(q); /* respect remote publications before this enqueue */
+    f->next_waiter = NULL;
+    if (q->ready_tail) q->ready_tail->next_waiter = f; else q->ready_head = f;
+    q->ready_tail = f;
+}
+
+static KronosFiber *pinned_q_pop_nopreempt(PinnedQueue *q) {
+    if (!q->ready_head) pinned_q_import(q);
+    KronosFiber *f = q->ready_head;
     if (f) {
-        q->head = f->next_waiter;
-        if (!q->head) {
-            q->tail = NULL;
-            atomic_store_explicit(&q->nonempty, false, memory_order_relaxed);
-        }
+        q->ready_head = f->next_waiter;
+        if (!q->ready_head) q->ready_tail = NULL;
         f->next_waiter = NULL;
     }
-    cspin_unlock(&q->lock);
     return f;
 }
 
+/* Owner-only, like pop: thieves may inspect inboxes/deques, never this FIFO. */
 static inline bool pinned_q_has_item(const PinnedQueue *q) {
-    return atomic_load_explicit(&q->nonempty, memory_order_acquire);
+    return q->ready_head || atomic_load_explicit(&q->nonempty, memory_order_acquire);
 }
 
 /* Underflow-Free Lock-Free Strided Vyukov MPMC GlobalRunQ */
@@ -3884,7 +3962,7 @@ static void io_finish(KronosWorker *w, KIoReq *q, ssize_t res) {
     if (res < 0) q->fiber->saved_errno = (int)-res;
     /* Owner-local resume, also valid for strictly pinned fibers. Do not
      * access q after publication: its storage belongs to the resumed frame. */
-    pinned_q_push_nopreempt(&w->pinned, q->fiber);
+    pinned_q_push_local(&w->pinned, q->fiber);
 }
 
 static void io_poll_op(KronosWorker *w, KIoReq *q) {
@@ -3960,11 +4038,13 @@ static void io_issue(KronosWorker *w, KIoReq *q) {
 static void io_service(KronosWorker *w, bool park) {
     KReactor *r = &w->io;
     if (park || r->watches || r->file_jobs) {
+        bool rang = false;
         struct epoll_event events[32];
         int n = epoll_wait(r->epfd, events, 32, park ? -1 : 0);
         if (n < 0 && errno != EINTR) { perror("reactor epoll_wait"); abort(); }
         for (int i = 0; i < n; ++i) {
             if (events[i].data.u64 == IO_BELL) {
+                rang = true;
                 uint64_t value;
                 ssize_t nr;
                 do { nr = read(r->bell, &value, sizeof(value)); } while (nr < 0 && errno == EINTR);
@@ -3973,7 +4053,9 @@ static void io_service(KronosWorker *w, bool park) {
                 io_poll_op(w, events[i].data.ptr);
             }
         }
-        if (r->file_jobs) {
+        /* The helper appends under mu BEFORE ringing. A later completion
+         * leaves another durable bell; no need to contend on every dispatch. */
+        if (rang && r->file_jobs) {
             pthread_mutex_lock(&r->mu);
             KIoList done = r->finished;
             r->finished = (KIoList){0};
@@ -4064,7 +4146,7 @@ static KronosFiber *fiber_alloc_stack_batch(void) {
     sc->total_bytes = total;
 
     KronosFiber *first = NULL;
-    KronosFiber *extra_head = NULL;
+    KronosFiber *extra_head = NULL, *extra_tail = NULL;
     for (int i = 0; i < KRONOS_STACK_BATCH; i++) {
         uint8_t *slot  = (uint8_t *)base + (size_t)i * unit;
         KronosFiber *f = (KronosFiber *)kronos_alloc(sizeof(KronosFiber));
@@ -4076,6 +4158,7 @@ static KronosFiber *fiber_alloc_stack_batch(void) {
         if (i == 0) {
             first = f;
         } else {
+            if (!extra_head) extra_tail = f;
             f->next_waiter = extra_head;
             extra_head = f;
         }
@@ -4085,12 +4168,11 @@ static KronosFiber *fiber_alloc_stack_batch(void) {
     tlock_lock(&g_kern.pool_lock);
     sc->next            = g_kern.stack_chunks;
     g_kern.stack_chunks = sc;
-    while (extra_head) {
-        KronosFiber *next = extra_head->next_waiter;
-        extra_head->next_waiter = g_kern.pool_head;
+    if (extra_tail) {
+        extra_tail->next_waiter = g_kern.pool_head;
         g_kern.pool_head = extra_head;
-        atomic_fetch_add_explicit(&g_kern.pool_count, 1, memory_order_relaxed);
-        extra_head = next;
+        int count = atomic_load_explicit(&g_kern.pool_count, memory_order_relaxed);
+        atomic_store_explicit(&g_kern.pool_count, count + KRONOS_STACK_BATCH - 1, memory_order_relaxed);
     }
     tlock_unlock(&g_kern.pool_lock);
     kronos_preempt_enable();
@@ -4134,18 +4216,20 @@ static KronosFiber *fiber_acquire(void) {
     if (g_kern.pool_head) {
         f = g_kern.pool_head;
         g_kern.pool_head = f->next_waiter;
-        atomic_fetch_sub_explicit(&g_kern.pool_count, 1, memory_order_relaxed);
+        int taken = 1;
         if (w) {
             int want = KRONOS_LOCAL_POOL_MAX / 2;
             while (w->local_pool_count < want && g_kern.pool_head) {
                 KronosFiber *extra = g_kern.pool_head;
                 g_kern.pool_head = extra->next_waiter;
-                atomic_fetch_sub_explicit(&g_kern.pool_count, 1, memory_order_relaxed);
+                ++taken;
                 extra->next_waiter = w->local_pool_head;
                 w->local_pool_head = extra;
                 w->local_pool_count++;
             }
         }
+        int count = atomic_load_explicit(&g_kern.pool_count, memory_order_relaxed);
+        atomic_store_explicit(&g_kern.pool_count, count - taken, memory_order_relaxed);
     }
     tlock_unlock(&g_kern.pool_lock);
     kronos_preempt_enable();
@@ -4198,7 +4282,8 @@ static void fiber_release(KronosWorker *w, KronosFiber *f) {
 
     /* Split spill list cleanly into pool vs destroy; lazy MADV_DONTNEED ONLY on batch stacks! */
     int pcnt = atomic_load_explicit(&g_kern.pool_count, memory_order_relaxed);
-    KronosFiber *to_pool    = NULL;
+    KronosFiber *to_pool = NULL, *pool_tail = NULL;
+    int to_pool_count = 0;
     KronosFiber *to_destroy = NULL;
     while (spill_head) {
         KronosFiber *next = spill_head->next_waiter;
@@ -4212,22 +4297,23 @@ static void fiber_release(KronosWorker *w, KronosFiber *f) {
                               (size_t)spill_head->stack_size - 16384u, MADV_DONTNEED);
                 spill_head->uses_since_trim = 0u;
             }
+            if (!to_pool) pool_tail = spill_head;
             spill_head->next_waiter = to_pool;
             to_pool = spill_head;
+            ++to_pool_count;
             pcnt++;
         }
         spill_head = next;
     }
 
-    if (to_pool) {
+    if (pool_tail) {
+        /* All pool-count writers hold pool_lock. The relaxed atomic is for
+         * unlocked pressure estimates, not inter-writer synchronization. */
         tlock_lock(&g_kern.pool_lock);
-        while (to_pool) {
-            KronosFiber *next = to_pool->next_waiter;
-            to_pool->next_waiter = g_kern.pool_head;
-            g_kern.pool_head = to_pool;
-            atomic_fetch_add_explicit(&g_kern.pool_count, 1, memory_order_relaxed);
-            to_pool = next;
-        }
+        pool_tail->next_waiter = g_kern.pool_head;
+        g_kern.pool_head = to_pool;
+        int count = atomic_load_explicit(&g_kern.pool_count, memory_order_relaxed);
+        atomic_store_explicit(&g_kern.pool_count, count + to_pool_count, memory_order_relaxed);
         tlock_unlock(&g_kern.pool_lock);
     }
 
@@ -4311,6 +4397,10 @@ static void kronos_enqueue_fiber(KronosFiber *f) {
 
 static KronosFiber *kronos_prepare_fiber(KronosFiberFn fn, void *arg,
                                          int preemptible, int pinned_core) {
+    if (UNLIKELY(!g_kern.workers || !fn || pinned_core < -1 || pinned_core >= g_kern.num_cores)) {
+        fprintf(stderr, "[KRONOS] Invalid fiber submission or runtime not running\n");
+        exit(EXIT_FAILURE);
+    }
     KronosFiber *f = fiber_acquire();
     f->fn            = fn;
     f->arg           = arg;
@@ -4319,7 +4409,7 @@ static KronosFiber *kronos_prepare_fiber(KronosFiberFn fn, void *arg,
     f->preempt_hits  = 0;
     f->saved_errno   = 0;
     f->saved_preempt = 1u;
-    f->pinned_core   = (int16_t)((pinned_core >= 0 && pinned_core < g_kern.num_cores) ? pinned_core : -1);
+    f->pinned_core   = (int16_t)pinned_core;
     if (f->uses_since_trim < 255u) f->uses_since_trim++;
     f->next_waiter   = NULL;
 
@@ -4347,43 +4437,39 @@ static void kronos_spawn(KronosFiberFn fn, void *arg) {
     kronos_spawn_ex(fn, arg, 1);
 }
 
-static void kronos_spawn_batch(KronosFiberFn fn, void *args_base, size_t arg_stride,
-                               int count, int preemptible) {
+static void spawn_batch_impl(KronosFiberFn fn, void *args_base, size_t arg_stride,
+                             int count, int preemptible, bool pinned) {
     if (count <= 0) return;
     int P = g_kern.num_cores;
-    int used_grq = 0;
+    if (!g_kern.workers || (args_base && arg_stride && (size_t)(count - 1) > PTRDIFF_MAX / arg_stride)) {
+        fprintf(stderr, "[KRONOS] Invalid batch extent or runtime not running\n");
+        exit(EXIT_FAILURE);
+    }
+    bool spilled = false;
     for (int i = 0; i < count; i++) {
-        void *a = (uint8_t *)args_base + (size_t)i * arg_stride;
-        KronosFiber *f = kronos_prepare_fiber(fn, a, preemptible, -1);
+        void *a = args_base ? (uint8_t *)args_base + (size_t)i * arg_stride : NULL;
         int target = i % P;
-        if (!inbox_push(&g_kern.workers[target].inbox, f)) {
-            (void)grq_push(&g_kern.global_rq, f);
-            used_grq = 1;
+        KronosFiber *f = kronos_prepare_fiber(fn, a, preemptible, pinned ? target : -1);
+        if (pinned) pinned_q_push(&g_kern.workers[target].pinned, f);
+        else if (!inbox_push(&g_kern.workers[target].inbox, f)) {
+            grq_push(&g_kern.global_rq, f);
+            spilled = true;
         }
     }
-    int wake_lim = (count < P) ? count : P;
-    int missed   = 0;
-    for (int i = 0; i < wake_lim; i++) {
-        if (!kronos_wake_worker(i)) missed++;
-    }
-    if (used_grq || missed > 0) kronos_wake_any(wake_lim);
+    int wake_lim = count < P ? count : P;
+    bool missed = false;
+    for (int i = 0; i < wake_lim; ++i) if (!kronos_wake_worker(i)) missed = true;
+    if (!pinned && (spilled || missed)) kronos_wake_any(wake_lim);
 }
 
-/* Strictly core-pinned batch spawn (zero cross-NUMA/CCD stealing for GEMM & first-touch!) */
+static void kronos_spawn_batch(KronosFiberFn fn, void *args_base, size_t arg_stride,
+                               int count, int preemptible) {
+    spawn_batch_impl(fn, args_base, arg_stride, count, preemptible, false);
+}
+
 static void kronos_spawn_batch_pinned(KronosFiberFn fn, void *args_base, size_t arg_stride,
                                       int count, int preemptible) {
-    if (count <= 0) return;
-    int P = g_kern.num_cores;
-    for (int i = 0; i < count; i++) {
-        void *a = (uint8_t *)args_base + (size_t)i * arg_stride;
-        int target = i % P;
-        KronosFiber *f = kronos_prepare_fiber(fn, a, preemptible, target);
-        pinned_q_push(&g_kern.workers[target].pinned, f);
-    }
-    int wake_lim = (count < P) ? count : P;
-    for (int i = 0; i < wake_lim; i++) {
-        (void)kronos_wake_worker(i);
-    }
+    spawn_batch_impl(fn, args_base, arg_stride, count, preemptible, true);
 }
 
 static uint32_t kronos_current_fiber_preempt_hits(void) {
@@ -4405,10 +4491,10 @@ static int kronos_current_core_id(void) {
 
 static inline void worker_put_yielded(KronosWorker *w, KronosFiber *f) {
     if (f->pinned_core >= 0) {
-        pinned_q_push_nopreempt(&w->pinned, f); /* already on its home worker */
+        pinned_q_push_local(&w->pinned, f); /* already on its home worker */
     } else {
         if (UNLIKELY(!deque_push(&w->deque, f))) grq_push_nopreempt(&g_kern.global_rq, f);
-        kronos_wake_one(); /* publish before checking for parked thieves */
+        if (g_kern.num_cores > 1) kronos_wake_one(); /* only thieves need a wake */
     }
 }
 
@@ -4441,9 +4527,8 @@ static ssize_t io_suspend(KIoOp op, int fd, void *buf, size_t len, socklen_t *ad
     /* Normal cooperative switches preserve ABI control registers. The I/O
      * API also preserves x87 data/status and MXCSR sticky exceptions, even
      * if unrelated fibers use the FPU while this request is outstanding. */
-    struct { _Alignas(16) unsigned char image[512]; } fp;
-    __asm__ volatile("fxsave64 %0\n\tfninit\n\tldmxcsr %1" : "=m"(fp) : "m"(g_default_mxcsr_asm)
-                     : "memory", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+    KronosFpImage fp;
+    fp_enter_default(&fp);
     KIoReq q = {.fiber=f, .op=op, .fd=fd, .buf=buf, .addrlen=addrlen, .watch=-1,
                 .len=len < 0x7ffff000u ? len : 0x7ffff000u}; /* Linux MAX_RW_COUNT */
     f->saved_errno = KRONOS_ERRNO;
@@ -4453,9 +4538,7 @@ static ssize_t io_suspend(KIoOp op, int fd, void *buf, size_t len, socklen_t *ad
     w->post_io = &q;
     kronos_ctx_to_sched(&f->ctx, &w->sched_ctx);
     kronos_resume_fiber_epilogue(f);
-    __asm__ volatile("fxrstor64 %0" :: "m"(fp) : "memory", "st", "st(1)", "st(2)", "st(3)",
-                     "st(4)", "st(5)", "st(6)", "st(7)", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
-                     "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    fp_restore(&fp);
     return q.result < 0 ? -1 : q.result;
 }
 
@@ -4469,6 +4552,26 @@ static int kronos_async_accept(int fd, struct sockaddr *addr, socklen_t *len) {
     return (int)io_suspend(KIO_ACCEPT, fd, addr, 0, len);
 }
 
+static inline KronosFiber *worker_take_local(KronosWorker *w, bool oldest) {
+    ChaseLevDeque *d = &w->deque;
+    if (g_kern.num_cores == 1) {
+        /* Only this worker ever touches its deque. External submissions go
+         * to the inbox/global ring. No last-item CAS or StoreLoad fence. */
+        uint64_t t = atomic_load_explicit(&d->top, memory_order_relaxed);
+        uint64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed);
+        if (t == b) return NULL;
+        uint64_t pos = oldest ? t : b - 1u;
+        KronosFiber *f = atomic_load_explicit(&d->buf[pos & KRONOS_DEQUE_MASK], memory_order_relaxed);
+        if (oldest) atomic_store_explicit(&d->top, t + 1u, memory_order_relaxed);
+        else atomic_store_explicit(&d->bottom, pos, memory_order_relaxed);
+        return f;
+    }
+    if (!oldest) return deque_pop(d);
+    KronosFiber *f = NULL;
+    (void)deque_steal_ex(d, &f);
+    return f;
+}
+
 /* Periodically take the oldest local entry too: two LIFO yielders must not
  * monopolize the bottom while an older fiber is stranded at the top. */
 static KronosFiber *worker_take_fair(KronosWorker *w) {
@@ -4479,7 +4582,7 @@ static KronosFiber *worker_take_fair(KronosWorker *w) {
         case 0: f = inbox_pop_nopreempt(&w->inbox); break;
         case 1: f = grq_pop_ring(&g_kern.global_rq); break;
         case 2: f = grq_pop_overflow(&g_kern.global_rq); break;
-        case 3: f = NULL; (void)deque_steal_ex(&w->deque, &f); break;
+        case 3: f = worker_take_local(w, true); break;
         default: f = pinned_q_pop_nopreempt(&w->pinned); break;
         }
         if (++src == 5) src = 0;
@@ -4496,7 +4599,7 @@ static inline KronosFiber *worker_take_ready(KronosWorker *w, bool on_scheduler)
         return worker_take_fair(w);
     }
     KronosFiber *f = pinned_q_pop_nopreempt(&w->pinned);
-    if (!f) f = deque_pop(&w->deque);
+    if (!f) f = worker_take_local(w, false);
     if (!f) f = inbox_pop_nopreempt(&w->inbox);
     if (!f) f = grq_pop_ring(&g_kern.global_rq);
     if (!f) f = grq_pop_overflow(&g_kern.global_rq);
@@ -5046,6 +5149,7 @@ static void *kronos_worker_main(void *arg) {
     pin_probe_cpu(cpuset, w->hw_cpu);
     CPU_FREE(cpuset);
 
+    __asm__ volatile("fninit" ::: "memory", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
     kronos_mxcsr_set(g_default_mxcsr_asm);
     kronos_fcw_set(g_default_fcw_asm);
 
@@ -5089,7 +5193,7 @@ static void *kronos_worker_main(void *arg) {
             if (!f) {
                 f = next_fiber;
             } else if (next_fiber->pinned_core >= 0) {
-                pinned_q_push_nopreempt(&w->pinned, next_fiber);
+                pinned_q_push_local(&w->pinned, next_fiber);
             } else if (!deque_push(&w->deque, next_fiber)) {
                 grq_push_nopreempt(&g_kern.global_rq, next_fiber);
             }
@@ -5143,7 +5247,7 @@ static void *kronos_worker_main(void *arg) {
                 /* An arbitrary interrupted instruction can have an address in
                  * this pthread's TLS in a register. Resume on this worker;
                  * the next explicit yield may migrate the fiber normally. */
-                pinned_q_push_nopreempt(&w->pinned, w->post_fiber);
+                pinned_q_push_local(&w->pinned, w->post_fiber);
                 break;
             case POST_DIRECT_REQUEUE:
                 worker_put_yielded(w, w->post_fiber);
@@ -5180,7 +5284,8 @@ static void *kronos_worker_main(void *arg) {
             }
             if (holds_spin_slot && idle_spins < 32) {
                 idle_spins++;
-                cpu_pause_ns((idle_spins < 10) ? 200ULL : 800ULL);
+                int pauses = idle_spins < 10 ? g_spins.idle_short : g_spins.idle_long;
+                for (int i = 0; i < pauses; ++i) cpu_pause();
             } else {
                 if (holds_spin_slot) {
                     atomic_fetch_sub_explicit(&g_kern.spinning_workers, 1, memory_order_release);
@@ -5223,8 +5328,9 @@ static void *kronos_worker_main(void *arg) {
 }
 
 static void kronos_init(int num_cores, uint64_t quantum_us) {
+    require_probe_owner("init");
+    if (g_kern.workers) { fprintf(stderr, "[KRONOS] Runtime already running\n"); exit(EXIT_FAILURE); }
     memset(&g_kern, 0, sizeof(g_kern));
-    if (g_cpu.probed_cpus <= 0) { fprintf(stderr, "[KRONOS] Probe CPUs before starting workers\n"); exit(EXIT_FAILURE); }
     if (num_cores <= 0) num_cores = g_cpu.probed_cpus;
     if (num_cores > KRONOS_MAX_CORES) num_cores = KRONOS_MAX_CORES;
     if (quantum_us < 200ULL)    quantum_us = 200ULL;
@@ -5234,7 +5340,7 @@ static void kronos_init(int num_cores, uint64_t quantum_us) {
     g_kern.host_pid   = getpid();
     g_kern.quantum_us = quantum_us;
     g_kern.quantum_ticks = g_cpu.tsc_clocksource_ok
-        ? (uint64_t)((double)g_kern.quantum_us * 1000.0 * g_cpu.tsc_ghz)
+        ? (g_kern.quantum_us * g_cpu.tsc_hz + 999999u) / 1000000u
         : (g_kern.quantum_us * 1000ULL);
 
     (void)kronos_quantum_clock_now();
@@ -5362,7 +5468,18 @@ static void kronos_quiesce_in_flight(void) {
     atomic_fetch_sub_explicit(&g_kern.drain_waiters, 1u, memory_order_relaxed);
 }
 
+static void release_cpu_probe(void) {
+    set_affinity_checked(g_caller_affinity);
+    CPU_FREE(g_caller_affinity);
+    g_caller_affinity = NULL;
+    g_affinity_bytes = 0;
+    g_cpu.probed_cpus = 0;
+}
+
 static void kronos_shutdown(void) {
+    if (!g_caller_affinity) return; /* idle; also safe after a completed shutdown */
+    require_probe_owner("shutdown");
+    if (!g_kern.workers) { release_cpu_probe(); return; } /* probe without init */
     kronos_quiesce_in_flight();
 
     atomic_store_explicit(&g_kern.lapic_stop, 1, memory_order_release);
@@ -5380,8 +5497,12 @@ static void kronos_shutdown(void) {
         check_pthread(pthread_join(g_kern.workers[i].thread, NULL), "pthread_join worker");
     }
 
-    (void)sigaction(SIGUSR1, &g_kern.old_sigusr1, NULL);
-    check_pthread(pthread_sigmask(SIG_SETMASK, &g_kern.old_main_sigmask, NULL), "restore signal mask");
+    if (sigaction(SIGUSR1, &g_kern.old_sigusr1, NULL) != 0) { perror("restore SIGUSR1"); exit(EXIT_FAILURE); }
+    /* Restore only the bit the runtime changed, not unrelated host changes. */
+    sigset_t reserved;
+    sigemptyset(&reserved); sigaddset(&reserved, SIGUSR1);
+    int how = sigismember(&g_kern.old_main_sigmask, SIGUSR1) ? SIG_BLOCK : SIG_UNBLOCK;
+    check_pthread(pthread_sigmask(how, &reserved, NULL), "restore SIGUSR1 mask");
 
     for (int i = 0; i < g_kern.num_cores; i++) {
         KronosWorker *w = &g_kern.workers[i];
@@ -5435,9 +5556,7 @@ static void kronos_shutdown(void) {
     free(g_kern.workers);
     g_kern.workers = NULL;
     kronos_slab_destroy();
-    set_affinity_checked(g_caller_affinity);
-    CPU_FREE(g_caller_affinity);
-    g_caller_affinity = NULL;
+    release_cpu_probe();
 }
 
 /* ============================================================================
@@ -5484,9 +5603,7 @@ static void latch_done(KronosLatch *l) {
 
 static void latch_wait(KronosLatch *l) {
     if (LIKELY(kronos_self() == NULL)) {
-        int spin_cap = (int)(3000.0 / g_pause_cycles);
-        if (spin_cap < 16) spin_cap = 16;
-        if (spin_cap > 96) spin_cap = 96;
+        const int spin_cap = g_spins.latch;
         for (int sp = 0; sp < spin_cap; sp++) {
             if (LIKELY(atomic_load_explicit(&l->state, memory_order_acquire) == 3u)) return;
             cpu_pause();
@@ -5583,14 +5700,7 @@ static inline void dissem_wait_group(KronosDissemBarrier *b, int group_base,
     uint32_t bank = ep & 1u;
     int self_idx  = group_base + local_id;
 
-    int yield_after;
-    if (UNLIKELY(g_kern.num_cores > g_cpu.probed_cpus)) {
-        yield_after = 64; /* Oversubscribed: yield quickly instead of burning cores */
-    } else {
-        yield_after = (int)(300000.0 / g_pause_cycles);
-        if (yield_after < 512)  yield_after = 512;
-        if (yield_after > 4096) yield_after = 4096;
-    }
+    const int yield_after = g_kern.num_cores > g_cpu.probed_cpus ? 64 : g_spins.barrier;
 
     for (int r = 0, step = 1; step < group_size; r++, step <<= 1) {
         /* Branchless 1-cycle wrap (eliminates 35-cycle IDIV modulo!) */
@@ -5606,7 +5716,7 @@ static inline void dissem_wait_group(KronosDissemBarrier *b, int group_base,
                 kronos_preempt_disable();
                 KronosWorker *w = kronos_self();
                 bool has_other = (w != NULL) &&
-                    (pinned_q_has_item(&w->pinned) || grq_has_item(&g_kern.global_rq) ||
+                    (w->io.pending || pinned_q_has_item(&w->pinned) || grq_has_item(&g_kern.global_rq) ||
                      inbox_has_item(&w->inbox) || deque_approx_size(&w->deque) > 0);
                 kronos_preempt_enable();
                 if (has_other) kronos_yield();
@@ -5618,7 +5728,8 @@ static inline void dissem_wait_group(KronosDissemBarrier *b, int group_base,
     }
 }
 
-/* Linearizable, Concurrent-Close-Safe, Tickless-External Vyukov MPMC Channel */
+/* Concurrent-close-safe, tickless-external Vyukov MPMC channel. A try can
+ * report would-block behind a pending reservation, not a global size sample. */
 #define KRONOS_CHAN_CAP        256
 #define KRONOS_CHAN_MASK       (KRONOS_CHAN_CAP - 1u)
 #define KRONOS_CHAN_CLOSED_BIT (UINT64_C(1) << 63)
@@ -5769,7 +5880,6 @@ static int chan_try_recv_core(KronosChan *ch, uint64_t *out, int *out_need_wake)
     *out_need_wake = 0;
     kronos_preempt_disable();
     uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
-    int close_spins = 0;
     for (;;) {
         ChanSlot *slot = &ch->slots[chan_slot_idx(pos)];
         uint64_t seq   = atomic_load_explicit(&slot->seq, memory_order_acquire);
@@ -5789,17 +5899,10 @@ static int chan_try_recv_core(KronosChan *ch, uint64_t *out, int *out_need_wake)
             uint64_t ep = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
             if (UNLIKELY((ep & KRONOS_CHAN_CLOSED_BIT) != 0ULL)) {
                 uint64_t cpos = ep & ~KRONOS_CHAN_CLOSED_BIT;
-                if (pos == cpos) {
-                    kronos_preempt_enable();
-                    return -1;
-                }
-                if (++close_spins >= 64) {
-                    kronos_preempt_enable();
-                    return -2;
-                }
-                cpu_pause();
-                pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
-                continue;
+                /* Reserved but not yet published: not EOF. The blocking path
+                 * must not park a NEW waiter after the close broadcast. */
+                kronos_preempt_enable();
+                return pos == cpos ? -1 : -2;
             }
             kronos_preempt_enable();
             return 0;
@@ -5820,7 +5923,7 @@ static int chan_try_recv(KronosChan *ch, uint64_t *out) {
     int wake = 0;
     int r = chan_try_recv_core(ch, out, &wake);
     if (UNLIKELY(wake)) chan_deliver_wakes(ch, wake);
-    return r;
+    return r == -2 ? 0 : r; /* would block, even if close raced a reservation */
 }
 
 static bool chan_send(KronosChan *ch, uint64_t val) {
@@ -5829,14 +5932,16 @@ static bool chan_send(KronosChan *ch, uint64_t val) {
         if (LIKELY(r == 1)) return true;
         if (UNLIKELY(r < 0)) return false;
 
-        /* Spin 64 pauses + 1 cooperative yield before triggering cross-core membarrier IPI! */
-        for (int s = 0; s < 64; s++) {
+        /* Spinning cannot schedule a peer fiber on the sole worker. */
+        bool fiber = kronos_self() != NULL;
+        int spins = fiber && g_kern.num_cores == 1 ? 0 : 64;
+        for (int s = 0; s < spins; s++) {
             cpu_pause();
             r = chan_try_send(ch, val);
             if (r == 1) return true;
             if (r < 0)  return false;
         }
-        if (kronos_self() != NULL) {
+        if (fiber) {
             kronos_yield();
             r = chan_try_send(ch, val);
             if (r == 1) return true;
@@ -5894,22 +5999,20 @@ static bool chan_recv_ex(KronosChan *ch, uint64_t *out) {
         int r = chan_try_recv(ch, out);
         if (LIKELY(r == 1)) return true;
         if (UNLIKELY(r == -1)) return false;
-        if (UNLIKELY(r == -2)) { kronos_yield(); continue; }
 
-        for (int s = 0; s < 64; s++) {
+        bool fiber = kronos_self() != NULL;
+        int spins = fiber && g_kern.num_cores == 1 ? 0 : 64;
+        for (int s = 0; s < spins; s++) {
             cpu_pause();
             r = chan_try_recv(ch, out);
             if (r == 1)  return true;
             if (r == -1) return false;
-            if (r == -2) break;
         }
-        if (UNLIKELY(r == -2)) { kronos_yield(); continue; }
-        if (kronos_self() != NULL) {
+        if (fiber) {
             kronos_yield();
             r = chan_try_recv(ch, out);
             if (r == 1)  return true;
             if (r == -1) return false;
-            if (r == -2) { kronos_yield(); continue; }
         }
 
         atomic_fetch_add_explicit(&ch->recv_waiters, 1u, memory_order_relaxed);
@@ -5918,7 +6021,6 @@ static bool chan_recv_ex(KronosChan *ch, uint64_t *out) {
         r = chan_try_recv(ch, out);
         if (r != 0) {
             atomic_fetch_sub_explicit(&ch->recv_waiters, 1u, memory_order_release);
-            if (r == -2) { kronos_yield(); continue; }
             return (r == 1);
         }
 
@@ -6159,26 +6261,14 @@ static uint8_t kbpf_insn_read_mask(const KBpfInsn *in, uint32_t caps) {
     }
 }
 
-static uint8_t kbpf_insn_kill_uninit_mask(const KBpfInsn *in) {
-    switch (in->op) {
-    case KOP_MOV_REG:
-    case KOP_MOV_IMM:
-    case KOP_MOV_IMM64:
-    case KOP_POPCNT:
-    case KOP_LZCNT:
-    case KOP_TZCNT:
-    case KOP_LOAD64:
-    case KOP_LOAD32:
-        return (uint8_t)(1u << in->dst);
-    case KOP_SUB_REG:
-    case KOP_XOR_REG:
-        return (in->dst == in->src) ? (uint8_t)(1u << in->dst) : 0u;
-    case KOP_MUL_IMM:
-    case KOP_AND_IMM:
-        return (in->imm32 == 0) ? (uint8_t)(1u << in->dst) : 0u;
-    default:
-        return 0u;
-    }
+typedef enum { KF_KILL, KF_PASS, KF_USE, KF_DEFINE } KBpfFlags;
+
+static KBpfFlags kbpf_flags(uint8_t op, bool bounded_mem) {
+    if (kbpf_is_cmov(op) || kbpf_is_jcc(op)) return KF_USE; /* also preserves flags */
+    if (op == KOP_CMP_REG || op == KOP_CMP_IMM) return KF_DEFINE;
+    if (op == KOP_MOV_REG || op == KOP_MOV_IMM || op == KOP_MOV_IMM64 || op == KOP_BSWAP64 ||
+        op == KOP_JMP || (!bounded_mem && op >= KOP_LOAD64 && op <= KOP_STORE32)) return KF_PASS;
+    return KF_KILL;
 }
 
 static uint8_t kbpf_insn_write_mask(const KBpfInsn *in) {
@@ -6298,7 +6388,7 @@ static int kbpf_verify(const KBpfInsn *prog, int n, uint32_t caps,
         snprintf(err_buf, err_sz, "unknown capability bits");
         return -1;
     }
-    int backedges    = 0;
+    KBpfFlags flag_rule[KBPF_MAX_INSNS];
 
     for (int pc = 0; pc < n; pc++) {
         const KBpfInsn *in = &prog[pc];
@@ -6386,18 +6476,16 @@ static int kbpf_verify(const KBpfInsn *prog, int n, uint32_t caps,
                 snprintf(err_buf, err_sz, "pc %d: illegal trivial infinite self-loop", pc);
                 return -1;
             }
-            if (in->imm32 < pc) {
-                if (!bounded_loop) {
-                    snprintf(err_buf, err_sz, "pc %d: backward branch requires CAP_BOUNDED_LOOP", pc);
-                    return -1;
-                }
-                backedges++;
+            if (in->imm32 < pc && !bounded_loop) {
+                snprintf(err_buf, err_sz, "pc %d: backward branch requires CAP_BOUNDED_LOOP", pc);
+                return -1;
             }
             break;
         default:
             snprintf(err_buf, err_sz, "pc %d: unknown opcode %u", pc, in->op);
             return -1;
         }
+        flag_rule[pc] = kbpf_flags(in->op, bounded_mem != 0);
     }
 
     uint8_t seen[KBPF_MAX_INSNS];
@@ -6415,59 +6503,19 @@ static int kbpf_verify(const KBpfInsn *prog, int n, uint32_t caps,
         qh++;
         const KBpfInsn *in = &prog[pc];
 
-        int next1 = -1, next2 = -1;
-        uint8_t fv1 = fv, fv2 = fv;
-
-        if (in->op == KOP_RET) {
-            reachable_ret = 1;
-        } else if (in->op == KOP_JMP) {
-            next1 = in->imm32;
-            fv1   = (bounded_loop && in->imm32 < pc) ? 0u : fv;
-        } else if (kbpf_is_jcc(in->op)) {
-            if (!fv) {
-                snprintf(err_buf, err_sz, "pc %d: conditional branch with undefined/clobbered flags", pc);
-                return -1;
-            }
-            if (pc + 1 >= n) {
-                snprintf(err_buf, err_sz, "pc %d: conditional branch fallthrough exits program", pc);
-                return -1;
-            }
-            next1 = in->imm32;
-            fv1   = (bounded_loop && in->imm32 < pc) ? 0u : fv;
-            next2 = pc + 1;
-            fv2   = fv;
-        } else if (kbpf_is_cmov(in->op)) {
-            if (!fv) {
-                snprintf(err_buf, err_sz, "pc %d: CMOV with undefined/clobbered flags", pc);
-                return -1;
-            }
-            if (pc + 1 >= n) {
-                snprintf(err_buf, err_sz, "pc %d: control flow falls off end of program", pc);
-                return -1;
-            }
-            next1 = pc + 1; fv1 = fv;
-        } else if (in->op == KOP_CMP_REG || in->op == KOP_CMP_IMM) {
-            if (pc + 1 >= n) {
-                snprintf(err_buf, err_sz, "pc %d: control flow falls off end of program", pc);
-                return -1;
-            }
-            next1 = pc + 1; fv1 = 1;
-        } else if (in->op == KOP_MOV_REG || in->op == KOP_MOV_IMM ||
-                   in->op == KOP_MOV_IMM64 || in->op == KOP_BSWAP64 ||
-                   ((in->op == KOP_LOAD64 || in->op == KOP_STORE64 ||
-                     in->op == KOP_LOAD32 || in->op == KOP_STORE32) && !bounded_mem)) {
-            if (pc + 1 >= n) {
-                snprintf(err_buf, err_sz, "pc %d: control flow falls off end of program", pc);
-                return -1;
-            }
-            next1 = pc + 1; fv1 = fv;
-        } else {
-            if (pc + 1 >= n) {
-                snprintf(err_buf, err_sz, "pc %d: control flow falls off end of program", pc);
-                return -1;
-            }
-            next1 = pc + 1; fv1 = 0;
+        if (in->op == KOP_RET) { reachable_ret = 1; continue; }
+        if (flag_rule[pc] == KF_USE && !fv) {
+            snprintf(err_buf, err_sz, "pc %d: condition uses undefined/clobbered flags", pc);
+            return -1;
         }
+        if (in->op != KOP_JMP && pc + 1 == n) {
+            snprintf(err_buf, err_sz, "pc %d: control flow falls off end of program", pc);
+            return -1;
+        }
+        int next1 = kbpf_is_branch(in->op) ? in->imm32 : pc + 1;
+        int next2 = kbpf_is_jcc(in->op) ? pc + 1 : -1;
+        uint8_t fv2 = flag_rule[pc] == KF_DEFINE ? 1u : flag_rule[pc] == KF_KILL ? 0u : fv;
+        uint8_t fv1 = next1 < pc ? 0u : fv2; /* taken backedge charges fuel and clobbers flags */
 
         if (next1 >= 0 && !(seen[next1] & (1u << fv1))) {
             seen[next1] |= (uint8_t)(1u << fv1);
@@ -6486,97 +6534,49 @@ static int kbpf_verify(const KBpfInsn *prog, int n, uint32_t caps,
 
     if (out_an) {
         memset(out_an, 0, sizeof(*out_an));
-        uint8_t fl_in[KBPF_MAX_INSNS], fl_out[KBPF_MAX_INSNS];
-        uint8_t rl_in[KBPF_MAX_INSNS], rl_out[KBPF_MAX_INSNS];
-        uint8_t dead[KBPF_MAX_INSNS];
-        memset(dead, 0, sizeof(dead));
-
-        /* Iterative fixed-point backward liveness + transitive dead-code elimination! */
-        int outer_changed = 1;
-        while (outer_changed) {
-            outer_changed = 0;
-            memset(fl_in,  0, sizeof(fl_in));
-            memset(fl_out, 0, sizeof(fl_out));
-            memset(rl_in,  0, sizeof(rl_in));
-            memset(rl_out, 0, sizeof(rl_out));
-
-            int changed = 1;
-            while (changed) {
-                changed = 0;
-                for (int pc = n - 1; pc >= 0; pc--) {
-                    if (!seen[pc]) continue;
-                    const KBpfInsn *in = &prog[pc];
-                    uint8_t fo = 0, ro = 0;
-                    if (in->op == KOP_RET) {
-                        fo = 0; ro = 0;
-                    } else if (in->op == KOP_JMP) {
-                        fo = (bounded_loop && in->imm32 < pc) ? 0u : fl_in[in->imm32];
-                        ro = rl_in[in->imm32];
-                    } else if (kbpf_is_jcc(in->op)) {
-                        uint8_t ft = (bounded_loop && in->imm32 < pc) ? 0u : fl_in[in->imm32];
-                        fo = (uint8_t)(ft | fl_in[pc + 1]);
-                        ro = (uint8_t)(rl_in[in->imm32] | rl_in[pc + 1]);
-                    } else {
-                        fo = fl_in[pc + 1];
-                        ro = rl_in[pc + 1];
-                    }
-
-                    uint8_t fi, ri;
-                    if (dead[pc]) {
-                        fi = fo;
-                        ri = ro;
-                    } else {
-                        if (kbpf_is_jcc(in->op) || kbpf_is_cmov(in->op)) {
-                            fi = 1;
-                        } else if (in->op == KOP_CMP_REG || in->op == KOP_CMP_IMM || in->op == KOP_RET) {
-                            fi = 0;
-                        } else if (in->op == KOP_MOV_REG || in->op == KOP_MOV_IMM ||
-                                   in->op == KOP_MOV_IMM64 || in->op == KOP_BSWAP64 || in->op == KOP_JMP ||
-                                   ((in->op == KOP_LOAD64 || in->op == KOP_STORE64 ||
-                                     in->op == KOP_LOAD32 || in->op == KOP_STORE32) && !bounded_mem)) {
-                            fi = fo;
-                        } else {
-                            fi = 0;
-                        }
-                        uint8_t rd = kbpf_insn_read_mask(in, caps);
-                        uint8_t kl = kbpf_insn_kill_uninit_mask(in);
-                        ri = (uint8_t)((ro & ~kl) | rd);
-                    }
-
-                    if (fo != fl_out[pc] || fi != fl_in[pc] || ro != rl_out[pc] || ri != rl_in[pc]) {
-                        fl_out[pc] = fo; fl_in[pc] = fi;
-                        rl_out[pc] = ro; rl_in[pc] = ri;
-                        changed = 1;
-                    }
-                }
+        uint8_t fl_in[KBPF_MAX_INSNS] = {0}, rl_in[KBPF_MAX_INSNS] = {0};
+        uint8_t reads[KBPF_MAX_INSNS], writes[KBPF_MAX_INSNS];
+        for (int pc = 0; pc < n; ++pc) {
+            const KBpfInsn *in = &prog[pc];
+            reads[pc] = kbpf_insn_read_mask(in, caps);
+            writes[pc] = kbpf_insn_write_mask(in);
+            out_an->reachable[pc] = seen[pc] != 0;
+            if (seen[pc] && kbpf_is_branch(in->op)) {
+                out_an->is_jump_target[in->imm32] = 1;
+                if (in->imm32 < pc) { out_an->is_loop_hdr[in->imm32] = 1; ++out_an->backedges; }
             }
-
-            for (int pc = 0; pc < n; pc++) {
-                if (!seen[pc] || dead[pc]) continue;
+        }
+        /* Compute demand starting at observable effects, not at every
+         * syntactic read. A pure result that nobody needs contributes no
+         * operands. This removes dead chains AND dead loop-carried cycles in
+         * one least fixed point. Loads, stores, control and fuel stay live. */
+        bool changed;
+        do {
+            changed = false;
+            for (int pc = n - 1; pc >= 0; --pc) {
+                if (!seen[pc]) continue;
                 const KBpfInsn *in = &prog[pc];
-                if ((kbpf_is_pure_dce_eligible(in->op) && !(rl_out[pc] & (1u << in->dst))) ||
-                    ((in->op == KOP_CMP_IMM || in->op == KOP_CMP_REG) && !fl_out[pc])) {
-                    dead[pc] = 1u;
-                    outer_changed = 1;
+                uint8_t fo = 0, ro = 0;
+                if (in->op != KOP_RET && in->op != KOP_JMP) {
+                    fo = fl_in[pc + 1]; ro = rl_in[pc + 1];
+                }
+                if (kbpf_is_branch(in->op)) {
+                    if (in->imm32 > pc) fo |= fl_in[in->imm32];
+                    ro |= rl_in[in->imm32];
+                }
+                bool dead = (kbpf_is_pure_dce_eligible(in->op) && !(ro & writes[pc])) ||
+                            (flag_rule[pc] == KF_DEFINE && !fo);
+                uint8_t ri = dead ? ro : (uint8_t)((ro & ~writes[pc]) | reads[pc]);
+                uint8_t fi = dead || flag_rule[pc] == KF_PASS ? fo : (uint8_t)(flag_rule[pc] == KF_USE);
+                out_an->dead[pc] = dead;
+                out_an->flags_live_after[pc] = fo;
+                out_an->regs_live_after[pc] = ro;
+                if (ri != rl_in[pc] || fi != fl_in[pc]) {
+                    rl_in[pc] = ri; fl_in[pc] = fi; changed = true;
                 }
             }
-        }
-
-        /* Final live-in at entry is precisely what can be read before being
-         * overwritten; another forward fixed point for zeroing is unnecessary. */
-
-        for (int pc = 0; pc < n; pc++) {
-            out_an->reachable[pc]        = (seen[pc] != 0) ? 1u : 0u;
-            out_an->dead[pc]             = dead[pc];
-            out_an->flags_live_after[pc] = fl_out[pc];
-            out_an->regs_live_after[pc]  = rl_out[pc];
-            if (seen[pc] && kbpf_is_branch(prog[pc].op)) {
-                out_an->is_jump_target[prog[pc].imm32] = 1u;
-                if (prog[pc].imm32 < pc) out_an->is_loop_hdr[prog[pc].imm32] = 1u;
-            }
-        }
+        } while (changed);
         out_an->prologue_zero_mask = (uint8_t)(rl_in[0] & 0xF1u);
-        out_an->backedges          = backedges;
     }
     return 0;
 }
@@ -7425,6 +7425,15 @@ static void kbpf_jit_free(KBpfCompiled *c) {
     }
 }
 
+/* The unchecked interpreter accepts only immutable, already verified code.
+ * Use the same post-bounds-check speculation fence as the native emitter. */
+static inline bool kbpf_mem_ok(bool bounded, uint64_t idx, uint64_t bytes, unsigned shift) {
+    if (!bounded) return true;
+    if (idx >= (bytes >> shift)) return false;
+    __asm__ volatile("lfence" ::: "memory");
+    return true;
+}
+
 static uint64_t kbpf_exec_interp_unchecked(const KBpfInsn *prog, int n, uint32_t caps,
                                            uint64_t a0, uint64_t a1, uint64_t a2) {
     int bounded_mem  = ((caps & KBPF_CAP_MEM_BOUNDED) != 0u);
@@ -7482,7 +7491,7 @@ static uint64_t kbpf_exec_interp_unchecked(const KBpfInsn *prog, int n, uint32_t
             break;
         }
         case KOP_LOAD64:
-            if (bounded_mem && r[in->idx] >= (r[3] >> 3)) { r[in->dst] = 0ULL; }
+            if (!kbpf_mem_ok(bounded_mem, r[in->idx], r[3], 3)) { r[in->dst] = 0ULL; }
             else {
                 uint64_t tmp = 0;
                 memcpy(&tmp, (const uint8_t *)(uintptr_t)(r[in->src] + r[in->idx] * 8ULL), 8);
@@ -7490,13 +7499,13 @@ static uint64_t kbpf_exec_interp_unchecked(const KBpfInsn *prog, int n, uint32_t
             }
             break;
         case KOP_STORE64:
-            if (!bounded_mem || r[in->idx] < (r[3] >> 3)) {
+            if (kbpf_mem_ok(bounded_mem, r[in->idx], r[3], 3)) {
                 uint64_t tmp = r[in->dst];
                 memcpy((uint8_t *)(uintptr_t)(r[in->src] + r[in->idx] * 8ULL), &tmp, 8);
             }
             break;
         case KOP_LOAD32:
-            if (bounded_mem && r[in->idx] >= (r[3] >> 2)) { r[in->dst] = 0ULL; }
+            if (!kbpf_mem_ok(bounded_mem, r[in->idx], r[3], 2)) { r[in->dst] = 0ULL; }
             else {
                 uint32_t tmp = 0;
                 memcpy(&tmp, (const uint8_t *)(uintptr_t)(r[in->src] + r[in->idx] * 4ULL), 4);
@@ -7504,7 +7513,7 @@ static uint64_t kbpf_exec_interp_unchecked(const KBpfInsn *prog, int n, uint32_t
             }
             break;
         case KOP_STORE32:
-            if (!bounded_mem || r[in->idx] < (r[3] >> 2)) {
+            if (kbpf_mem_ok(bounded_mem, r[in->idx], r[3], 2)) {
                 uint32_t tmp = (uint32_t)r[in->dst];
                 memcpy((uint8_t *)(uintptr_t)(r[in->src] + r[in->idx] * 4ULL), &tmp, 4);
             }
@@ -7555,9 +7564,11 @@ static uint64_t kbpf_exec_interp_unchecked(const KBpfInsn *prog, int n, uint32_t
 
 static uint64_t kbpf_exec_interp_ex(const KBpfInsn *prog, int n, uint32_t caps,
                                     uint64_t a0, uint64_t a1, uint64_t a2) {
-    char err[64];
-    if (UNLIKELY(kbpf_verify(prog, n, caps, err, sizeof(err), NULL) != 0)) return 0;
-    return kbpf_exec_interp_unchecked(prog, n, caps, a0, a1, a2);
+    if (!prog || n < 1 || n > KBPF_MAX_INSNS) return 0;
+    KBpfInsn snapshot[KBPF_MAX_INSNS];
+    memcpy(snapshot, prog, (size_t)n * sizeof(*prog));
+    if (UNLIKELY(kbpf_verify(snapshot, n, caps, NULL, 0, NULL) != 0)) return 0;
+    return kbpf_exec_interp_unchecked(snapshot, n, caps, a0, a1, a2);
 }
 
 /* ============================================================================
@@ -8270,7 +8281,8 @@ __asm__(
     "vpxord %zmm30, %zmm30, %zmm30\n\t" "vpxord %zmm31, %zmm31, %zmm31\n\t"
 
     "testq %rdi, %rdi\n\t"
-    "jle .Le14_store\n\t"
+    "jg 1f\n\t" "movl %r9d, %eax\n\t" "andl $3, %eax\n\t" "cmpl $1, %eax\n\t"
+    "je .Le14_done\n\t" "jmp .Le14_store\n\t" "1:\n\t"
     "movq %rdi, %rax\n\t"
     "shrq $2, %rax\n\t"
     "jz .Le14_tail\n\t"
@@ -8521,7 +8533,8 @@ __asm__(
     "vpxord %zmm29, %zmm29, %zmm29\n\t" "vpxord %zmm30, %zmm30, %zmm30\n\t" "vpxord %zmm31, %zmm31, %zmm31\n\t"
 
     "testq %rdi, %rdi\n\t"
-    "jle .Le9_store\n\t"
+    "jg 1f\n\t" "movl %r9d, %eax\n\t" "andl $3, %eax\n\t" "cmpl $1, %eax\n\t"
+    "je .Le9_done\n\t" "jmp .Le9_store\n\t" "1:\n\t"
     "movq %rdi, %rax\n\t"
     "shrq $2, %rax\n\t"
     "jz .Le9_tail\n\t"
@@ -8698,8 +8711,8 @@ __asm__(
     "kronos_pack_a_mr6_avx2_8k:\n\t"
     ".cfi_startproc\n\t"
     ".byte 0xf3, 0x0f, 0x1e, 0xfa\n\t"
-    "shrq $3, %rdi\n\t"
-    "jz .Lpa6_done\n\t"
+    "sarq $3, %rdi\n\t"
+    "jle .Lpa6_done\n\t"
     "movq %r8,  %r11\n\t"
     "movq %rdx, %r8\n\t"
     "leaq (,%rdx,2), %r9\n\t"
@@ -8744,8 +8757,8 @@ __asm__(
     "kronos_pack_a_mr14_avx512_16k:\n\t"
     ".cfi_startproc\n\t"
     ".byte 0xf3, 0x0f, 0x1e, 0xfa\n\t"
-    "shrq $4, %rdi\n\t"
-    "jz .Lpa14z_done\n\t"
+    "sarq $4, %rdi\n\t"
+    "jle .Lpa14z_done\n\t"
     "movq %r8,  %r11\n\t"
     "movq %rdx, %r8\n\t"
     "leaq (,%rdx,2), %r9\n\t"
@@ -8785,8 +8798,8 @@ __asm__(
     "kronos_pack_a_mr9_avx512_16k:\n\t"
     ".cfi_startproc\n\t"
     ".byte 0xf3, 0x0f, 0x1e, 0xfa\n\t"
-    "shrq $4, %rdi\n\t"
-    "jz .Lpa9z_done\n\t"
+    "sarq $4, %rdi\n\t"
+    "jle .Lpa9z_done\n\t"
     "movq %r8,  %r11\n\t"
     "movq %rdx, %r8\n\t"
     "leaq (,%rdx,2), %r9\n\t"
@@ -8824,28 +8837,26 @@ __asm__(
 
 static void kronos_gemm_6x16_fallback(int64_t kc, const float *Ap, const float *Bp,
                                       float *C, int64_t ldc_bytes, int64_t beta_mode, float beta) {
-    float acc[6][16];
-    memset(acc, 0, sizeof(acc));
-    for (int64_t p = 0; p < kc; p++) {
-        const float *a = Ap + p * 6;
-        const float *b = Bp + p * 16;
-        for (int r = 0; r < 6; r++) {
-            float av = a[r];
-            for (int c = 0; c < 16; c++) acc[r][c] += av * b[c];
+    if (kc <= 0 && beta_mode == 1) return;
+    const int64_t ldc = ldc_bytes / (int64_t)sizeof(float);
+    /* Two rows at a time: eight four-float accumulators fit the baseline
+     * x86-64 register file. Keep the reduction order for each element and
+     * let the compiler vectorize across independent columns, not across K. */
+    for (int r = 0; r < 6; r += 2) {
+        float lo[16] = {0}, hi[16] = {0};
+        for (int64_t p = 0; p < kc; ++p) {
+            const float *b = Bp + p * 16;
+            float a0 = Ap[p * 6 + r], a1 = Ap[p * 6 + r + 1];
+            for (int c = 0; c < 16; ++c) { lo[c] += a0 * b[c]; hi[c] += a1 * b[c]; }
         }
-    }
-    int64_t ldc = ldc_bytes / (int64_t)sizeof(float);
-    if (beta_mode == 0) {
-        for (int r = 0; r < 6; r++) memcpy(C + r * ldc, acc[r], 16 * sizeof(float));
-    } else if (beta_mode == 1) {
-        for (int r = 0; r < 6; r++) {
-            float *crow = C + r * ldc;
-            for (int c = 0; c < 16; c++) crow[c] += acc[r][c];
-        }
-    } else {
-        for (int r = 0; r < 6; r++) {
-            float *crow = C + r * ldc;
-            for (int c = 0; c < 16; c++) crow[c] = beta * crow[c] + acc[r][c];
+        float *c0 = C + r * ldc, *c1 = c0 + ldc;
+        if (beta_mode == 0) { memcpy(c0, lo, sizeof(lo)); memcpy(c1, hi, sizeof(hi)); }
+        else if (beta_mode == 1) {
+            for (int c = 0; c < 16; ++c) { c0[c] += lo[c]; c1[c] += hi[c]; }
+        } else {
+            for (int c = 0; c < 16; ++c) {
+                c0[c] = beta * c0[c] + lo[c]; c1[c] = beta * c1[c] + hi[c];
+            }
         }
     }
 }
@@ -9160,7 +9171,6 @@ typedef struct {
     int                   panels_per_mc;
     int                   total_mr_panels;
     float                 alpha, beta;
-    GemmTuning            tun;
     const float          *A;
     const float          *B;
     float                *C;
@@ -9389,6 +9399,7 @@ static void kronos_sgemm_tn(int transA, int transB, int M, int N, int K, float a
     if (M == 0 || N == 0) return;
     bool scale_only = K == 0 || alpha == 0.0f;
     if (scale_only && beta == 1.0f) return;
+    if (!g_kern.workers) { fprintf(stderr, "[KRONOS] GEMM requires a running runtime\n"); return; }
     int req_lda = transA ? M : K;
     int req_ldb = transB ? K : N;
     if (UNLIKELY(!C || ldc < N || (!scale_only && (!A || !B || lda < req_lda || ldb < req_ldb)))) {
@@ -9485,7 +9496,6 @@ static void kronos_sgemm_tn(int transA, int transB, int M, int N, int K, float a
         .total_mr_panels = total_mr_panels,
         .alpha           = alpha,
         .beta            = beta,
-        .tun             = tun,
         .A               = A,
         .B               = B,
         .C               = C,
@@ -9598,7 +9608,7 @@ typedef struct {
     int          iters;
     KronosLatch *latch;
     uint64_t     cycles;
-    uint64_t     corruptions;
+    uint64_t     corruptions, swaps, refills;
 } SlabBenchArg;
 
 static void slab_bench_fiber(void *arg) {
@@ -9608,6 +9618,10 @@ static void slab_bench_fiber(void *arg) {
     size_t   sizes[32];
     uint64_t errs = 0;
 
+    /* Pinned, nonpreemptible measurement: exclude setup and subsequent
+     * descriptor recycling from this fiber's miss and swap counts. */
+    SlabCoreCache *cc = kronos_self_slab();
+    uint64_t swaps0 = stat_load(&cc->mag_swaps), refills0 = stat_load(&cc->depot_refills);
     uint64_t c0 = rdtsc_begin();
     for (int i = 0; i < a->iters; i++) {
         int slot = i & 31;
@@ -9636,6 +9650,8 @@ static void slab_bench_fiber(void *arg) {
     uint64_t c1 = rdtsc_end();
     a->cycles      = (c1 > c0) ? (c1 - c0) : 1ULL;
     a->corruptions = errs;
+    a->swaps = stat_load(&cc->mag_swaps) - swaps0;
+    a->refills = stat_load(&cc->depot_refills) - refills0;
     latch_done(a->latch);
 }
 
@@ -9714,29 +9730,14 @@ static void run_stage1_slab(void) {
     KronosLatch latch;
     latch_init(&latch, (uint32_t)nf);
 
-    uint64_t allocs_before = 0, refills_before = 0, swaps_before = 0;
-    for (int c = 0; c < g_kern.num_cores; c++) {
-        allocs_before  += stat_load(&g_slab.cores[c].fast_allocs);
-        refills_before += stat_load(&g_slab.cores[c].depot_refills);
-        swaps_before   += stat_load(&g_slab.cores[c].mag_swaps);
-    }
-
-    for (int i = 0; i < nf; i++) args[i] = (SlabBenchArg){ i, iters, &latch, 0, 0 };
+    for (int i = 0; i < nf; i++) args[i] = (SlabBenchArg){ .fiber_idx=i, .iters=iters, .latch=&latch };
     uint64_t t0 = monotonic_ns();
     kronos_spawn_batch_pinned(slab_bench_fiber, args, sizeof(SlabBenchArg), nf, 0);
     latch_wait(&latch);
     uint64_t t1 = monotonic_ns();
     uint64_t dt_ns = safe_delta_ns(t1, t0);
 
-    uint64_t fast_allocs = 0, mag_swaps = 0, depot_refills = 0;
-    for (int c = 0; c < g_kern.num_cores; c++) {
-        fast_allocs   += stat_load(&g_slab.cores[c].fast_allocs);
-        mag_swaps     += stat_load(&g_slab.cores[c].mag_swaps);
-        depot_refills += stat_load(&g_slab.cores[c].depot_refills);
-    }
-    fast_allocs   -= allocs_before;
-    mag_swaps     -= swaps_before;
-    depot_refills -= refills_before;
+    uint64_t mag_swaps = 0, depot_refills = 0;
 
     KronosChan xch;
     chan_init(&xch);
@@ -9753,6 +9754,8 @@ static void run_stage1_slab(void) {
     for (int i = 0; i < nf; i++) {
         sum_cy     += args[i].cycles;
         total_errs += args[i].corruptions;
+        mag_swaps += args[i].swaps;
+        depot_refills += args[i].refills;
     }
 
     int pass = lut_ok && align_ok && (unique_1k_colors == 4u) && (total_errs == 0);
@@ -9761,8 +9764,8 @@ static void run_stage1_slab(void) {
     double cy_per_pair = (double)sum_cy / ((double)nf * (double)iters);
     double ns_per_pair = cy_per_pair * g_cpu.ns_per_cycle;
     double mops        = (double)total_ops / ((double)dt_ns / 1e3);
-    double hit_pct     = (fast_allocs > 0)
-        ? 100.0 * (double)(fast_allocs - depot_refills) / (double)fast_allocs : 100.0;
+    uint64_t allocs = total_ops / 2u;
+    double hit_pct = 100.0 * (1.0 - (double)depot_refills / (double)allocs);
 
     g_tel.slab_cy_pair       = cy_per_pair;
     g_tel.slab_mops          = mops;
@@ -11006,10 +11009,10 @@ static void run_stage4_gemm(int dim, const char *req_kernel) {
     gemm_ws_destroy(&ws);
 }
 
-/* --- Stage 5: Quiesced Per-Core NUMA/L3 Telemetry HUD + JSON/CSV Export --- */
-static void run_stage5_telemetry_hud(void) {
+/* Final scheduler/timer snapshot, including I/O-only runs. */
+static void collect_runtime_telemetry(void) {
     kronos_quiesce_in_flight();
-    print_stage(5, "KRONOS-X v5.0 PER-CORE NUMA/L3 WORK-STEALING, TIMERS & PREEMPTION HUD");
+    KPRINTF("\n%s%s[RUNTIME TOTALS]%s All selected workloads, including async I/O\n", C_MAG, C_BOLD, C_RST);
 
     uint64_t tot_exec = 0, tot_sw = 0, tot_dir = 0, tot_steal = 0, tot_pre = 0, tot_def = 0, tot_sleep = 0;
     uint64_t max_sw = 1;
@@ -11044,6 +11047,7 @@ static void run_stage5_telemetry_hud(void) {
     g_tel.timer_jitter_avg_us = (tw > 0) ? ((double)tj_sum / (double)tw / 1e3) : 0.0;
     g_tel.timer_jitter_max_us = (double)tj_max / 1e3;
 
+    if (g_out_mode != OUT_PRETTY) return;
     KPRINTF("  %-10s %-7s %7s %10s %9s %7s %7s %6s  %s\n",
             "vCore/CPU", "NUMA/L3", "Fibers", "CtxSwitch", "1HopDir", "Stolen", "Preempt", "Parks", "Activity Load Bar");
     KPRINTF("  %s────────── ─────── ─────── ────────── ───────── ─────── ─────── ──────  ────────────────────%s\n",
@@ -11498,8 +11502,8 @@ int main(int argc, char **argv) {
 
     KPRINTF("  CPU Model   : %s%s%s (%s%s)\n", C_BOLD, g_cpu.brand, C_RST,
             g_cpu.vendor, g_cpu.has_hybrid ? ", Hybrid P/E" : "");
-    KPRINTF("  Topology    : %d online / %d allowed (%d phys, %d P-core, %d pkg, %d NUMA, %d L3) -> %s%d vCores%s\n",
-            g_cpu.online_cpus, g_cpu.avail_cpus, g_cpu.phys_cores, g_cpu.p_cores,
+    KPRINTF("  Topology    : %d online / %d allowed (%d phys, %d P-core); active: %d pkg, %d NUMA, %d L3 -> %s%d vCores%s\n",
+            g_cpu.online_cpus, g_cpu.allowed_cpus, g_cpu.phys_cores, g_cpu.p_cores,
             g_cpu.num_packages, g_cpu.num_numa_nodes, g_cpu.num_l3_domains,
             C_CYAN, req_cores, C_RST);
     if (req_cores > g_cpu.avail_cpus) {
@@ -11546,9 +11550,9 @@ int main(int argc, char **argv) {
         run_stage2_scheduler_and_preemption();
         run_stage3_jit();
         run_stage4_gemm(gemm_dim, req_gemm_kernel);
-        run_stage5_telemetry_hud();
     }
     run_stage6_io();
+    collect_runtime_telemetry();
     kronos_shutdown();
     int final_fds = io_fd_count();
     g_tel.io_fd_delta = final_fds - initial_fds;

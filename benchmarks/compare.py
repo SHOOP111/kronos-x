@@ -14,6 +14,7 @@ METRICS = {
     "mux_yield_ns": "unpinned mux wall ns/yield ↓",
     "slab_mops": "slab M ops/s ↑",
     "channel_mmsgs": "channel M msg/s ↑",
+    "jit_compile_us": "256-insn dead chain µs/compile+retire ↓",
 }
 
 

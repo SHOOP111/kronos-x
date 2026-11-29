@@ -8,6 +8,8 @@ assert r['failures'] == r['io_errors'] == r['io_fd_delta'] == r['io_ring_maps_li
 assert r['io_completed'] == r['io_submitted'] > 0, r
 assert r['io_bytes'] == 2 * min(r['cores'], 8) * 65537, r
 assert r['io_idle_wakes'] == min(r['cores'], 8), r
+assert r['tot_fibers'] >= r['io_idle_wakes'] > 0 and r['tot_switches'] >= r['tot_fibers'], r
+assert r['tot_preempts'] >= r['io_async_preempts'] and r['tot_reactor_parks'] > 0, r
 assert r['io_async_enabled'] and r['io_async_preempts'] > 0, r
 if mode == 'epoll':
     assert r['io_uring_workers'] == r['io_cqes'] == 0 and r['io_epoll_arms'] and r['io_file_ops'], r
