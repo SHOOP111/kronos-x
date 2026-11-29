@@ -1081,6 +1081,7 @@ int main(int argc, char **argv) {
     test_jit_demand_and_snapshot();
     test_empty_microkernels();
     test_scheduler_pin_and_grq_overflow();
+    test_pool_transfers();
     test_latch_semantics();
     test_dissem_barrier_wrap();
     test_channel_ext_futex_and_races();

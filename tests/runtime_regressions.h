@@ -26,6 +26,15 @@ static void test_61_dispatch_fairness(void) {
     w->io.pending = 1;
     w->dispatch_ticks = KRONOS_FAIR_INTERVAL - 1u;
     bool io_turn = !worker_take_ready(w, false);
+    /* Same setup, now with a single owner straddling uint64 rollover. */
+    int prior_workers = g_kern.num_cores;
+    g_kern.num_cores = 1;
+    atomic_store(&w->deque.top, UINT64_MAX-1u); atomic_store(&w->deque.bottom, UINT64_MAX-1u);
+    int single_ok = deque_push(&w->deque, f) && deque_push(&w->deque, f+1) && deque_push(&w->deque, f+2) &&
+                    worker_take_local(w, false) == f+2 && worker_take_local(w, true) == f &&
+                    worker_take_local(w, false) == f+1 && !worker_take_local(w, true) && !worker_take_local(w, false);
+    g_kern.num_cores = prior_workers;
+    t_report(single_ok, "single_worker_deque_endpoints", "alternate newest and oldest over cursor wrap");
     free(w);
     t_report(seen == 7u && first_shared == 61u && io_turn, "61_hop_fairness_and_io_turn",
              "oldest/inbox/global=%u first_shared=%u io_turn=%d", seen, first_shared, io_turn);
@@ -177,7 +186,14 @@ static void test_channel_rollover_and_baton(void) {
     atomic_store(&ch.send_waiters, 2u);
     if (chan_try_send_core(&ch, 31, &wake) != 1 || !(wake & CHAN_WAKE_SEND)) ok = 0;
     if (chan_try_send_core(&ch, 32, &wake) != 1 || (wake & CHAN_WAKE_SEND)) ok = 0;
-    t_report(ok, "channel_rollover_close_and_wake_baton", "FIFO drain and same-side wake after out-of-order completion");
+    chan_init(&ch);
+    atomic_store(&ch.enq_pos, 1u); /* close is sequenced after a sender reserved slot zero */
+    chan_close(&ch);
+    if (chan_try_recv(&ch, &out) != 0) ok = 0;
+    first->val = 47;
+    atomic_store_explicit(&first->seq, 1u, memory_order_release);
+    if (chan_try_recv(&ch, &out) != 1 || out != 47 || chan_try_recv(&ch, &out) != -1) ok = 0;
+    t_report(ok, "channel_rollover_close_and_wake_baton", "FIFO drain, reserved head at close, and same-side wake");
 }
 
 typedef struct {
@@ -310,6 +326,28 @@ static void test_batch_arguments(void) {
              "batch_null_and_shared_arguments", "empty, NULL with/without stride, repeated non-NULL argument");
 }
 
+static void pool_batch_parent(void *arg) {
+    kronos_spawn_batch_pinned(count_batch_arg, arg, 0, 4 * KRONOS_LOCAL_POOL_MAX, 0);
+}
+
+static void test_pool_transfers(void) {
+    _Atomic unsigned ran = 0;
+    kronos_spawn_batch_pinned(pool_batch_parent, &ran, 0, g_kern.num_cores, 0);
+    kronos_quiesce_in_flight(); /* no owners will mutate the pool snapshots */
+    int ok = atomic_load(&ran) == (unsigned)(4 * KRONOS_LOCAL_POOL_MAX * g_kern.num_cores);
+    int batch = 0;
+    for (int i = -1; i < g_kern.num_cores; ++i) {
+        KronosWorker *w = i < 0 ? NULL : &g_kern.workers[i];
+        int expected = w ? w->local_pool_count : atomic_load(&g_kern.pool_count);
+        KronosFiber *f = w ? w->local_pool_head : g_kern.pool_head;
+        int n = 0;
+        while (f && n < expected) { batch += f->from_batch; f = f->next_waiter; ++n; }
+        if (f || n != expected) ok = 0;
+    }
+    t_report(ok && batch == atomic_load(&g_kern.batch_stacks_allocated), "stack_pool_batch_transfers",
+             "checked global/local list lengths and all %d retained batch stacks after nested spawn", batch);
+}
+
 typedef struct { KronosDissemBarrier bar; KronosLatch done; int fd[2], read_ok, write_ok; } IoBarrier;
 
 static void io_barrier_reader(void *arg) {
@@ -407,7 +445,9 @@ static void test_cache_topology(void) {
             if (fd < 0 || write(fd, values[i][j], len) != (ssize_t)len || close(fd)) { perror("write cache fixture"); exit(1); }
         }
     }
-    int ok = cache_domain_at(tmp, 2) == 18 && cache_domain_at(tmp, 3) == 4 && cache_domain_at(tmp, 1) < 0;
+    int l2, l3;
+    cache_domains_at(tmp, &l2, &l3);
+    int ok = l2 == 18 && l3 == 4;
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             char path[64]; snprintf(path, sizeof(path), "%s/%s", indices[i], keys[j]);
@@ -417,6 +457,8 @@ static void test_cache_topology(void) {
     }
     close(dir);
     if (rmdir(tmp)) ok = 0;
+    cache_domains_at(tmp, &l2, &l3);
+    ok &= l2 < 0 && l3 < 0;
     int saved[4], ids[] = {18, 18, 4, -1};
     memcpy(saved, g_cpu.ordered_l2, sizeof(saved)); memcpy(g_cpu.ordered_l2, ids, sizeof(ids));
     CpuCoreSample sample = {.l2_bytes=600, .l2_shared=2};
