@@ -155,15 +155,25 @@ jobs:
               python3 tests/check_io_report.py epoll < report.json
             done
           done
-      - name: Actual EPERM during setup must transparently select epoll
+      - name: Seccomp EPERM at setup, enter or first real submission must transparently select epoll
         run: |
-          timeout -k 5 45 ./deny-uring ./kronos --io-only --cores 4 --json > report.json
-          python3 tests/check_io_report.py epoll < report.json
+          for denied in setup enter submit; do
+            timeout -k 5 45 ./deny-uring "$denied" ./kronos --io-only --cores 4 --json > report.json
+            python3 tests/check_io_report.py epoll < report.json
+          done
       - name: Native ring completions (no silent fallback)
         run: |
           for iteration in 1 2 3; do
             KRONOS_IO_BACKEND=uring timeout -k 5 45 ./kronos --io-only --cores 4 --quantum-us 200 --json > report.json
             python3 tests/check_io_report.py uring < report.json
+          done
+
+      - name: Check heap ownership after all fibers and file helpers exit
+        run: |
+          clang -std=gnu11 -O2 -g -Wall -Wextra -Wshadow -Werror -pthread -fsanitize=leak kernel.c -o kronos-lsan
+          for backend in epoll uring; do
+            LSAN_OPTIONS=exitcode=23 KRONOS_IO_BACKEND="$backend" timeout -k 5 45 ./kronos-lsan --io-only --cores 4 --json > report.json
+            python3 tests/check_io_report.py "$backend" < report.json
           done
 
   cross-microarch:
@@ -225,4 +235,6 @@ jobs:
 
       - name: Run cppcheck
         run: |
-          cppcheck --enable=warning,performance,portability --std=c11 --suppress=missingIncludeSystem --inline-suppr kernel.c
+          # Use Clang's GNU-C front end: the built-in cppcheck parser stops at
+          # the x86 fixed-register syscall operands before reaching the reactor.
+          cppcheck --clang=clang --enable=warning,performance,portability --std=c11 --suppress=missingIncludeSystem --inline-suppr kernel.c

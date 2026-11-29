@@ -200,7 +200,7 @@ typedef struct {
     uint64_t tot_ipis;
     uint64_t tot_reactor_parks;
     uint64_t io_submitted, io_completed, io_bytes, io_async_preempts, io_cqes, io_epoll_arms, io_file_ops;
-    unsigned io_ring_workers;
+    unsigned io_ring_workers, io_idle_wakes;
     int      io_errors, io_fd_delta;
     uint64_t timer_wakeups;
     double   timer_jitter_avg_us;
@@ -3393,7 +3393,7 @@ typedef struct {
 typedef struct {
     KIoRing ring;
     int epfd, bell;
-    bool use_ring;
+    bool use_ring, require_ring;
     unsigned pending, watches, file_jobs;
     uint64_t submitted, completed, cqes_seen, epoll_arms, file_ops;
     /* epoll does not support regular files: at most one lazy helper/worker.
@@ -3768,6 +3768,8 @@ fail:
  * I/O. Limit outstanding SQEs to CQ capacity so a completion cannot be lost. */
 static int io_ring_submit(KIoRing *u, KIoReq *q) {
     unsigned tail = __atomic_load_n(u->sq_tail, __ATOMIC_RELAXED);
+    /* Acquire the kernel's release before reusing an SQE slot. */
+    if (tail - __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE) >= u->depth) return EBUSY;
     unsigned i = tail & u->sq_mask;
     struct io_uring_sqe *s = &((struct io_uring_sqe *)u->sqe_map)[i];
     memset(s, 0, sizeof(*s));
@@ -3843,10 +3845,11 @@ static void io_init(KReactor *r, const char *mode) {
     }
     check_pthread(pthread_mutex_init(&r->mu, NULL), "file mutex");
     check_pthread(pthread_cond_init(&r->cv, NULL), "file condition");
+    r->require_ring = strcmp(mode, "uring") == 0;
     if (strcmp(mode, "epoll")) {
         int error = io_ring_open(r);
         r->use_ring = !error;
-        if (error && !strcmp(mode, "uring")) {
+        if (error && r->require_ring) {
             errno = error; perror("required io_uring reactor"); exit(EXIT_FAILURE);
         }
     }
@@ -3945,8 +3948,14 @@ static void io_issue(KronosWorker *w, KIoReq *q) {
     if (r->use_ring && r->ring.busy < r->ring.depth) {
         int error = io_ring_submit(&r->ring, q);
         if (!error) return;
-        /* Only an unconsumed SQE can reach here. No duplicate I/O on errors. */
-        if (error != EAGAIN && error != EBUSY) { io_finish(w, q, -error); return; }
+        /* A filter can allow the empty setup probe but deny non-empty enter.
+         * Only an UNCONSUMED SQE reaches here. Stop issuing, keep draining any
+         * already submitted work, and never replay an operation with a CQE. */
+        if (!r->require_ring && (error == EPERM || error == EACCES || error == ENOSYS)) {
+            r->use_ring = false;
+        } else if (error != EAGAIN && error != EBUSY) {
+            io_finish(w, q, -error); return;
+        }
     }
 #endif
     io_fallback(w, q);
@@ -4437,7 +4446,8 @@ static ssize_t io_suspend(KIoOp op, int fd, void *buf, size_t len, socklen_t *ad
      * API also preserves x87 data/status and MXCSR sticky exceptions, even
      * if unrelated fibers use the FPU while this request is outstanding. */
     struct { _Alignas(16) unsigned char image[512]; } fp;
-    __asm__ volatile("fxsave64 %0" : "=m"(fp) :: "memory");
+    __asm__ volatile("fxsave64 %0\n\tfninit\n\tldmxcsr %1" : "=m"(fp) : "m"(g_default_mxcsr_asm)
+                     : "memory", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
     KIoReq q = {.fiber=f, .op=op, .fd=fd, .buf=buf, .addrlen=addrlen, .watch=-1,
                 .len=len < 0x7ffff000u ? len : 0x7ffff000u}; /* Linux MAX_RW_COUNT */
     f->saved_errno = KRONOS_ERRNO;
@@ -6824,7 +6834,7 @@ static void kbpf_emit_pass(const KBpfInsn *prog, int n, uint32_t caps,
         int branch = pc + (and_cmp0 ? 2 : 1);
         if ((and_cmp0 || in->op == KOP_CMP_REG || in->op == KOP_CMP_IMM) &&
             branch < n && an->reachable[branch] && !an->dead[branch] &&
-            !an->is_jump_target[branch] && kbpf_is_jcc(prog[branch].op)) {
+            (!an->is_jump_target[branch] || (and_cmp0 && !an->is_loop_hdr[branch])) && kbpf_is_jcc(prog[branch].op)) {
             bool back = bounded_loop && prog[branch].imm32 < branch;
             size_t jlen = (back || is_short[branch]) ? 2u : 6u;
             size_t prefix;
@@ -11094,16 +11104,21 @@ static void io_test_reader(void *arg) {
     uint16_t fc = kronos_fcw_get(), wanted_fc = 0x077fu;
     kronos_mxcsr_set(wanted); kronos_fcw_set(wanted_fc);
     latch_done(a->armed);
+    /* A masked invalid exception is sticky in x87, separately from MXCSR. */
+    __asm__ volatile("fnclex\n\tfldz\n\tfldz\n\tfdivp\n\tfstp %%st(0)" ::: "st", "st(1)", "memory");
     for (;;) {
         KRONOS_ERRNO = 321;
         ssize_t n = kronos_async_read(a->fd, buf, sizeof(buf));
         if (n < 0) { ++a->errors; break; }
-        if (KRONOS_ERRNO != 321 || kronos_mxcsr_get() != wanted || kronos_fcw_get() != wanted_fc) ++a->errors;
+        uint16_t sw;
+        __asm__ volatile("fnstsw %0" : "=a"(sw) :: "memory");
+        if (KRONOS_ERRNO != 321 || kronos_mxcsr_get() != wanted || kronos_fcw_get() != wanted_fc || !(sw & 1u)) ++a->errors;
         if (!n) break;
         for (ssize_t i = 0; i < n; ++i, ++a->moved)
             if (buf[i] != io_test_byte(a->id, a->moved)) ++a->errors;
     }
     if (a->moved != IO_TEST_BYTES) ++a->errors;
+    __asm__ volatile("fnclex" ::: "memory");
     kronos_mxcsr_set(mx); kronos_fcw_set(fc);
     close(a->fd);
     latch_done(a->done);
@@ -11143,7 +11158,9 @@ static void io_test_acceptor(void *arg) {
     int fd = kronos_async_accept(a->fd, (struct sockaddr *)&peer, &plen);
     if (fd < 0) ++a->errors;
     else {
-        if (KRONOS_ERRNO != 789 || !(fcntl(fd, F_GETFD) & FD_CLOEXEC) || !(fcntl(fd, F_GETFL) & O_NONBLOCK)) ++a->errors;
+        if (KRONOS_ERRNO != 789) ++a->errors;
+        int descriptor = fcntl(fd, F_GETFD), status = fcntl(fd, F_GETFL);
+        if (descriptor < 0 || status < 0 || !(descriptor & FD_CLOEXEC) || !(status & O_NONBLOCK)) ++a->errors;
         unsigned char id = 0;
         if (kronos_async_read(fd, &id, 1) != 1 || id >= IO_ACCEPTS) ++a->errors;
         else if (atomic_fetch_or(a->seen, UINT64_C(1) << id) & (UINT64_C(1) << id)) ++a->errors;
@@ -11162,6 +11179,49 @@ static void io_test_file(void *arg) {
     if (kronos_async_read(-1, got, 1) != -1 || KRONOS_ERRNO != EBADF) ++a->errors;
     close(a->fd);
     latch_done(a->done);
+}
+
+static void io_test_idle_reader(void *arg) {
+    IoTest *a = arg;
+    unsigned char byte = 0;
+    int flags = fcntl(a->fd, F_GETFL);
+    latch_done(a->armed);
+    if (kronos_async_read(a->fd, &byte, 1) != 1 || byte != a->id || flags < 0 ||
+        (flags & O_NONBLOCK) || flags != fcntl(a->fd, F_GETFL)) ++a->errors;
+    close(a->fd);
+    latch_done(a->done);
+}
+
+/* No runnable producer fiber, timer, or spawn can rescue a lost CQ/readiness
+ * wake here: the controller writes a byte only after the worker announces park. */
+static int io_test_idle_wake(int p) {
+    IoTest readers[8] = {{0}};
+    int peers[8], errors = 0;
+    KronosLatch armed, done;
+    latch_init(&armed, (unsigned)p); latch_init(&done, (unsigned)p);
+    for (int i = 0; i < p; ++i) {
+        int sv[2]; /* deliberately blocking socket; fallback uses per-call MSG_DONTWAIT */
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) { perror("idle socketpair"); exit(EXIT_FAILURE); }
+        peers[i] = sv[1];
+        readers[i] = (IoTest){.fd=sv[0], .id=(unsigned)i+1u, .armed=&armed, .done=&done};
+        kronos_enqueue_fiber(kronos_prepare_fiber(io_test_idle_reader, &readers[i], 1, i));
+    }
+    latch_wait(&armed);
+    uint64_t limit = deadline_after_ns(monotonic_ns(), UINT64_C(5000000000));
+    for (int i = 0; i < p; ++i) {
+        bool announced = false;
+        do {
+            if (atomic_load(&g_kern.workers[i].park_state) == 1u) { announced = true; break; }
+            sleep_ns_eintr(100000u);
+        } while (monotonic_ns() < limit);
+        if (announced) ++g_tel.io_idle_wakes; else ++errors;
+        unsigned char byte = (unsigned char)readers[i].id;
+        if (send(peers[i], &byte, 1, MSG_NOSIGNAL) != 1) ++errors;
+        close(peers[i]);
+    }
+    latch_wait(&done);
+    for (int i = 0; i < p; ++i) errors += readers[i].errors;
+    return errors;
 }
 
 static int io_fd_count(void) {
@@ -11189,6 +11249,7 @@ static void run_stage6_io(void) {
     int before_fds = io_fd_count();
     uint64_t before_pre = io_async_count();
     int p = g_kern.num_cores < 8 ? g_kern.num_cores : 8, streams = 2*p;
+    int idle_errors = io_test_idle_wake(p);
     IoTest readers[16] = {{0}}, writers[16] = {{0}}, acceptors[IO_ACCEPTS] = {{0}};
     int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -11233,7 +11294,7 @@ static void run_stage6_io(void) {
     latch_wait(&done);
     kronos_quiesce_in_flight();
     close(listener);
-    int errors = file.errors;
+    int errors = file.errors + idle_errors;
     for (unsigned i = 0; i < IO_ACCEPTS; ++i) errors += acceptors[i].errors;
     if (atomic_load(&seen) != (UINT64_C(1) << IO_ACCEPTS)-1u) ++errors;
     for (int i = 0; i < streams; ++i) {
@@ -11280,10 +11341,10 @@ static void emit_structured_telemetry(int fails) {
         printf(",\n  \"io_uring_workers\": %u, \"io_async_enabled\": %s, \"io_submitted\": %" PRIu64
                ", \"io_completed\": %" PRIu64 ", \"io_bytes\": %" PRIu64 ", \"io_async_preempts\": %" PRIu64
                ", \"io_cqes\": %" PRIu64 ", \"io_epoll_arms\": %" PRIu64 ", \"io_file_ops\": %" PRIu64
-               ", \"io_fd_delta\": %d, \"io_ring_maps_live\": %u, \"io_errors\": %d",
+               ", \"io_idle_wakes\": %u, \"io_fd_delta\": %d, \"io_ring_maps_live\": %u, \"io_errors\": %d",
                g_tel.io_ring_workers, g_kern.preempt_supported ? "true" : "false", g_tel.io_submitted, g_tel.io_completed,
                g_tel.io_bytes, g_tel.io_async_preempts, g_tel.io_cqes, g_tel.io_epoll_arms, g_tel.io_file_ops,
-               g_tel.io_fd_delta, atomic_load(&g_io_live_maps), g_tel.io_errors);
+               g_tel.io_idle_wakes, g_tel.io_fd_delta, atomic_load(&g_io_live_maps), g_tel.io_errors);
         printf(",\n"
                "  \"cores\": %d,\n"
                "  \"numa_nodes\": %d,\n"

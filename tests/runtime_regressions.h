@@ -38,15 +38,22 @@ static void test_and_jcc_layout(void) {
     g_cpu.is_intel = 1;
     static const int32_t imm[] = {0, 1, 128, -2, INT32_MIN};
     for (int variant = -1; variant < 5; ++variant) for (int high = 0; high <= 1; ++high)
-    for (int fill = 0; fill < 32; ++fill) for (int back = 0; back <= 1; ++back) {
-        KBpfInsn p[64]; int n = 0;
+    for (int fill = 0; fill < 32; ++fill) for (int path = 0; path < 3; ++path) {
+        KBpfInsn p[64]; int n = 0, alternate = -1;
+        bool back = path == 1;
         uint8_t d = high ? 7 : 0;
         p[n++] = (KBpfInsn){.op=KOP_MOV_REG,.dst=d,.src=1};
+        if (path == 2) { /* Jcc itself is a legal target, with live incoming flags. */
+            p[n++] = (KBpfInsn){.op=KOP_CMP_IMM,.dst=1};
+            alternate = n;
+            p[n++] = (KBpfInsn){.op=KOP_JE};
+        }
         for (int i = 0; i < fill; ++i) p[n++] = (KBpfInsn){.op=KOP_BSWAP64,.dst=d};
         int a = n;
         p[n++] = (KBpfInsn){.op=variant < 0 ? KOP_AND_REG : KOP_AND_IMM,.dst=d,.src=2,.imm32=variant < 0 ? 0 : imm[variant]};
         p[n++] = (KBpfInsn){.op=KOP_CMP_IMM,.dst=d};
         int j = n;
+        if (alternate >= 0) p[alternate].imm32 = j;
         p[n++] = (KBpfInsn){.op=KOP_JNE,.imm32=back ? 0 : j+2};
         p[n++] = (KBpfInsn){.op=KOP_MOV_IMM,.dst=d,.imm32=17};
         p[n++] = (KBpfInsn){.op=KOP_MOV_REG,.dst=0,.src=d};
