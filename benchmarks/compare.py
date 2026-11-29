@@ -10,7 +10,8 @@ import sys
 
 METRICS = {
     "gemm_gflops": "SGEMM GFLOP/s ↑",
-    "yield_ns": "wall ns/yield ↓",
+    "yield_ns": "pinned wall ns/yield ↓",
+    "mux_yield_ns": "unpinned mux wall ns/yield ↓",
     "slab_mops": "slab M ops/s ↑",
     "channel_mmsgs": "channel M msg/s ↑",
 }

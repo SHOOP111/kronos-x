@@ -2,6 +2,76 @@
 #ifndef KRONOS_RUNTIME_REGRESSIONS_H
 #define KRONOS_RUNTIME_REGRESSIONS_H
 
+static void test_61_dispatch_fairness(void) {
+    /* Before startup: synthetic queue ownership, no racing steals. Keep the
+     * local bottom perpetually occupied and require progress for other sources. */
+    KronosWorker *w = xaligned_alloc(64, sizeof(*w));
+    memset(w, 0, sizeof(*w));
+    grq_init(&g_kern.global_rq); pinned_q_init(&w->pinned); deque_init(&w->deque); inbox_init(&w->inbox);
+    KronosFiber f[4] = {0};
+    (void)deque_push(&w->deque, &f[0]); /* oldest local */
+    (void)deque_push(&w->deque, &f[1]); /* hot LIFO entry */
+    (void)inbox_push(&w->inbox, &f[2]);
+    grq_push(&g_kern.global_rq, &f[3]);
+    unsigned seen = 0, first_shared = 0;
+    for (unsigned tick = 1; tick <= 5u*KRONOS_FAIR_INTERVAL; ++tick) {
+        KronosFiber *next = worker_take_ready(w, false);
+        if (next == &f[1]) (void)deque_push(&w->deque, next);
+        else if (next == &f[0]) seen |= 1u;
+        else if (next == &f[2] || next == &f[3]) {
+            if (!first_shared) first_shared = tick;
+            seen |= next == &f[2] ? 2u : 4u;
+        }
+    }
+    w->io.pending = 1;
+    w->dispatch_ticks = KRONOS_FAIR_INTERVAL - 1u;
+    bool io_turn = !worker_take_ready(w, false);
+    free(w);
+    t_report(seen == 7u && first_shared == 61u && io_turn, "61_hop_fairness_and_io_turn",
+             "oldest/inbox/global=%u first_shared=%u io_turn=%d", seen, first_shared, io_turn);
+}
+
+static void test_and_jcc_layout(void) {
+    /* Exercise Intel padding on EVERY host, before worker startup. Inspect
+     * final byte offsets in both branch layouts, not just the DCE counters. */
+    int intel = g_cpu.is_intel, errors = 0, cases = 0;
+    g_cpu.is_intel = 1;
+    static const int32_t imm[] = {0, 1, 128, -2, INT32_MIN};
+    for (int variant = -1; variant < 5; ++variant) for (int high = 0; high <= 1; ++high)
+    for (int fill = 0; fill < 32; ++fill) for (int back = 0; back <= 1; ++back) {
+        KBpfInsn p[64]; int n = 0;
+        uint8_t d = high ? 7 : 0;
+        p[n++] = (KBpfInsn){.op=KOP_MOV_REG,.dst=d,.src=1};
+        for (int i = 0; i < fill; ++i) p[n++] = (KBpfInsn){.op=KOP_BSWAP64,.dst=d};
+        int a = n;
+        p[n++] = (KBpfInsn){.op=variant < 0 ? KOP_AND_REG : KOP_AND_IMM,.dst=d,.src=2,.imm32=variant < 0 ? 0 : imm[variant]};
+        p[n++] = (KBpfInsn){.op=KOP_CMP_IMM,.dst=d};
+        int j = n;
+        p[n++] = (KBpfInsn){.op=KOP_JNE,.imm32=back ? 0 : j+2};
+        p[n++] = (KBpfInsn){.op=KOP_MOV_IMM,.dst=d,.imm32=17};
+        p[n++] = (KBpfInsn){.op=KOP_MOV_REG,.dst=0,.src=d};
+        p[n++] = (KBpfInsn){.op=KOP_RET};
+        KBpfAnalysis an; char err[96];
+        uint32_t caps = back ? KBPF_CAP_BOUNDED_LOOP : KBPF_CAP_NONE;
+        if (kbpf_verify(p, n, caps, err, sizeof(err), &an) != 0) { ++errors; continue; }
+        for (unsigned short_form = 0; short_form <= 1; ++short_form) {
+            uint8_t code[1024], shorts[64] = {0}; shorts[j] = (uint8_t)short_form;
+            JitBuf buf = {.buf=code,.cap=sizeof(code)};
+            size_t offsets[64], abort_off; JitPatch patches[128];
+            int np, ph, de, pz, pads;
+            kbpf_emit_pass(p, n, caps, &an, shorts, &buf, offsets, &abort_off, patches, &np, &ph, &de, &pz, &pads);
+            size_t width = variant < 0 ? 3u : variant == 0 ? 2u+(unsigned)high : variant == 1 ? 3u+(unsigned)high :
+                           variant == 2 ? (high ? 7u : 5u) : variant == 3 ? 4u : (high ? 7u : 6u);
+            size_t end = offsets[j] + (back || short_form ? 2u : 6u);
+            if (buf.overflow || offsets[j] != offsets[a]+width || offsets[a+1] != offsets[j] ||
+                offsets[a]/32 != (end-1)/32 || !(end & 31u)) ++errors;
+            ++cases;
+        }
+    }
+    g_cpu.is_intel = intel;
+    t_report(cases && !errors, "and_cmp0_jcc_fused_layout", "layouts=%d errors=%d", cases, errors);
+}
+
 static void test_timer_heap_order_without_clock(void) {
     enum { N = 180 };
     WorkerTimerHeap heap;

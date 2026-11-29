@@ -1020,6 +1020,8 @@ int main(int argc, char **argv) {
     printf("\n=== KRONOS-X White-Box Adversarial Test Suite ===\n");
     kronos_probe_silicon(req_cores);
     if (req_cores <= 0) req_cores = g_cpu.avail_cpus;
+    test_61_dispatch_fairness();
+    test_and_jcc_layout();
     test_timer_heap_order_without_clock(); /* before any worker or timer controller exists */
 
     printf("Silicon: %s | avail=%d | using=%d vCores | AVX2=%d FMA=%d BMI1=%d BMI2=%d AVX512F=%d\n",

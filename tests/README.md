@@ -4,6 +4,7 @@
 
 `runtime_regressions.h` adds cases that do not need the clock, or a lucky scheduler interleaving, to reach the boundary under examination:
 
+- A continuously hot local LIFO queue across 61-hop fairness turns; Intel AND/CMP-zero/Jcc layout offsets for low/high registers, short and long branches, and metered backedges.
 - Private queues filled to capacity with counters near `INT64_MAX` and `UINT64_MAX`; actual global-ring spill and FIFO drain.
 - Channel cursor rollover, full/closed return values, and both sides of the wake hand-off after an out-of-order ring publication.
 - A private 180-entry timer heap grown before the timer controller starts, checked against an independently ordered list. Real fiber sleeps are checked separately for early wakeups.
@@ -12,10 +13,14 @@
 
 The existing 500-program differential arithmetic suite still checks six input vectors per program. Half the programs are straight-line and half use fuel-metered loops. Loop programs must also be rejected without the loop capability. Each independent runtime lifecycle starts with a fresh CPU probe and must restore its caller's affinity and SIGUSR1 mask at shutdown.
 
+## Stage 6
+
+The standalone binary adds an async I/O workload (`--io-only` to isolate it). It drives more simultaneous accepts than ring credits on one shared AF_UNIX listener, tiny socket buffers, short reads/writes, EOF, a temporary regular file and `EBADF`. It checks every payload byte and accepted connection ID, errno, floating-point controls and MXCSR flags, observed non-deferred preemptions on supported builds, submitted vs completed operations, and resource counts before and after teardown. Hosted CI runs forced epoll, actual syscall-denial fallback, and explicitly selects the ring backend for positive coverage. Timeouts bound hangs; a quiet or skipped backend does not count as validation of its CQ path.
+
 ## Benchmark methodology
 
 The **Paired runtime benchmarks** workflow compiles the same `benchmarks/workload.c` against the base and head `kernel.c`. It uses one hosted VM, GCC flags and CPU masks for both, and reports the actual selected kernel. No emulated run is used for performance comparisons.
 
-Each case has one warm-up process per revision and four alternating base/head pairs. Within a process SGEMM does an untimed warm-up plus five timed calls on identical, exactly representable FP32 inputs. The other workloads measure wall time for completed yields (not individual switch latency), slab allocations + frees, and channel messages. Computation and delivery checks must succeed before a sample is reported. Unavailable ISA paths are marked **skipped**, not treated as zero-speed results.
+Each case has one warm-up process per revision and four alternating base/head pairs. Within a process SGEMM does an untimed warm-up plus five timed calls on identical, exactly representable FP32 inputs. The other workloads measure wall time for pinned and unpinned completed yields (aggregate wall time, not individual switch latency), slab allocations + frees, and channel messages. Computation and delivery checks must succeed before a sample is reported. Unavailable ISA paths are marked **skipped**, not treated as zero-speed results.
 
 See the Actions job summary or its `paired-benchmarks-*` artifact for the compared SHAs, CPU indices, compiler and hardware info, per-run JSON/stderr, medians and ranges. Comparisons on a shared VM are observational, not timing pass/fail thresholds.

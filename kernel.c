@@ -7,7 +7,8 @@
  *      gcc -std=gnu11 -O3 -Wall -Wextra -Wshadow -pthread kernel.c -o kronos
  *      ./kronos [--cores N] [--gemm N] [--quantum-us Q]
  *               [--gemm-kernel auto|avx512|avx512-9x48|avx2|scalar]
- *               [--no-color] [--json | --csv]
+ *               [--io-only] [--no-color] [--json | --csv]
+ *  KRONOS_IO_BACKEND=auto|uring|epoll (auto falls back without changing host policy).
  *
  *  Runtime contract: probe, initialize and shut down on the same host thread.
  *  The controller stays within the probed CPU set until shutdown. Cooperative
@@ -38,6 +39,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <link.h>
@@ -54,6 +56,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -61,6 +68,20 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && defined(__has_include)
+# if __has_include(<linux/io_uring.h>)
+#  include <linux/io_uring.h>
+# endif
+#endif
+/* FAST_POLL-era UAPI includes READ, WRITE, ACCEPT and current-position I/O. */
+#if defined(IORING_FEAT_FAST_POLL) && defined(SYS_io_uring_enter)
+#define KRONOS_HAVE_URING 1
+#else
+#define KRONOS_HAVE_URING 0
+#endif
+#define KRONOS_IO_DEPTH 32u
+#define KRONOS_FAIR_INTERVAL 61u
 
 /* Stable Linux membarrier UAPI values. These are enum members, not macros;
  * testing defined(MEMBARRIER_CMD_...) silently compiled out the fast path. */
@@ -177,7 +198,10 @@ typedef struct {
     uint64_t tot_steals;
     uint64_t tot_preempts;
     uint64_t tot_ipis;
-    uint64_t tot_futex;
+    uint64_t tot_reactor_parks;
+    uint64_t io_submitted, io_completed, io_bytes, io_async_preempts, io_cqes, io_epoll_arms, io_file_ops;
+    unsigned io_ring_workers;
+    int      io_errors, io_fd_delta;
     uint64_t timer_wakeups;
     double   timer_jitter_avg_us;
     double   timer_jitter_max_us;
@@ -263,7 +287,8 @@ static inline uint64_t monotonic_ns(void) {
     if (UNLIKELY(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)) {
         /* Also callable from the signal handler: no stdio or allocation here. */
         static const char msg[] = "[KRONOS] CLOCK_MONOTONIC unavailable\n";
-        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+        ssize_t reported = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
+        (void)reported; /* best effort; never recurse into error reporting */
         _exit(EXIT_FAILURE);
     }
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
@@ -2949,6 +2974,7 @@ typedef enum {
     POST_PREEMPT_REQUEUE,
     POST_UNLOCK_CSPIN,
     POST_UNLOCK_CSPIN_WAKE_LAPIC,
+    POST_IO,
     POST_FIBER_DONE
 } PostSwitchAction;
 
@@ -3334,6 +3360,51 @@ static void worker_timer_init(WorkerTimerHeap *th) {
     if (!th->entries) { perror("calloc worker timers"); exit(1); }
 }
 
+/* One request lives on its suspended fiber's stack. Only the owner reactor
+ * may finish it. The optional file helper hands it back under a mutex; no
+ * runnable fiber ever retains an SQE, epoll watch, or helper queue entry. */
+typedef enum { KIO_READ, KIO_WRITE, KIO_ACCEPT } KIoOp;
+typedef struct KIoReq {
+    struct KIoReq *next;
+    KronosFiber *fiber;
+    void *buf;
+    socklen_t *addrlen;
+    size_t len;
+    ssize_t result; /* nonnegative value or negative errno */
+    KIoOp op;
+    bool socket_nowait;
+    int fd, watch;
+} KIoReq;
+
+typedef struct { KIoReq *head, *tail; } KIoList;
+
+typedef struct {
+    int fd;
+#if KRONOS_HAVE_URING
+    void *sq_map, *cq_map, *sqe_map;
+    size_t sq_len, cq_len, sqe_len;
+    unsigned *sq_head, *sq_tail, *array, *cq_head, *cq_tail;
+    struct io_uring_cqe *cqes;
+    unsigned sq_mask, cq_mask;
+#endif
+    unsigned depth, busy;
+} KIoRing;
+
+typedef struct {
+    KIoRing ring;
+    int epfd, bell;
+    bool use_ring;
+    unsigned pending, watches, file_jobs;
+    uint64_t submitted, completed, cqes_seen, epoll_arms, file_ops;
+    /* epoll does not support regular files: at most one lazy helper/worker.
+     * It never runs fibers, touches an SQ/CQ, or holds a lock across I/O. */
+    pthread_t helper;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool started, stop;
+    KIoList jobs, finished;
+} KReactor;
+
 struct KronosWorker {
     CACHELINE_ALIGN KronosCtx    sched_ctx;        /* +0..63 */
     int                          id;               /* +64 */
@@ -3352,7 +3423,7 @@ struct KronosWorker {
     uint8_t                      is_ecore;         /* +152 */
     uint8_t                      _lapic_pad[39];
 
-    /* Per-worker targeted futex park word (0=RUN, 1=SLEEP, 2=NOTIFIED) */
+    /* Publication handshake for the reactor doorbell (0=RUN, 1=SLEEP, 2=NOTIFIED). */
     CACHELINE_ALIGN _Atomic uint32_t park_state;
 
     /* Worker-private hot execution state */
@@ -3362,7 +3433,8 @@ struct KronosWorker {
     KronosCompactSpin           *post_cspin;
     KronosFiber                 *local_pool_head;
     int                          local_pool_count;
-    unsigned                     next_source; /* owner-only round-robin cursor */
+    unsigned                     next_source, dispatch_ticks;
+    KIoReq                      *post_io;
     uint64_t                     rng_state;
 
     _Atomic uint64_t             stat_executed;
@@ -3371,7 +3443,9 @@ struct KronosWorker {
     _Atomic uint64_t             stat_steals;
     _Atomic uint64_t             stat_preemptions;
     _Atomic uint64_t             stat_deferred_preempts;
-    _Atomic uint64_t             stat_futex_sleeps;
+    _Atomic uint64_t             stat_reactor_parks;
+
+    CACHELINE_ALIGN KReactor     io;
 
     PinnedQueue                  pinned;
     WorkerTimerHeap              timers;
@@ -3598,12 +3672,335 @@ static void kronos_discover_code_bounds(void) {
     if (!ctx.saw_shared_libc) g_kern.is_static_binary = 1;
 }
 
+/* ---------- Owner-only async reactor and durable scheduler doorbell ---------- */
+enum { IO_BELL = 1, IO_CQ = 2 };
+static _Atomic unsigned g_io_live_maps;
+
+static void io_list_put(KIoList *l, KIoReq *q) {
+    q->next = NULL;
+    if (l->tail) l->tail->next = q; else l->head = q;
+    l->tail = q;
+}
+
+static KIoReq *io_list_take(KIoList *l) {
+    KIoReq *q = l->head;
+    if (q) { l->head = q->next; if (!l->head) l->tail = NULL; q->next = NULL; }
+    return q;
+}
+
+/* May be called by a running fiber. Unlike libc write(), this cannot change
+ * its errno. EAGAIN means a wake is already durably present in the eventfd. */
+static void io_ring_bell(int fd) {
+    uint64_t one = 1;
+    long rc;
+    do {
+        rc = SYS_write;
+        __asm__ volatile("syscall" : "+a"(rc) : "D"((long)fd), "S"(&one), "d"(sizeof(one))
+                         : "rcx", "r11", "cc", "memory");
+    } while (rc == -EINTR);
+    if (UNLIKELY(rc != (long)sizeof(one) && rc != -EAGAIN)) abort();
+}
+
+#if KRONOS_HAVE_URING
+static void *io_map(int fd, size_t n, off_t off) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off);
+    if (p == MAP_FAILED) return NULL;
+    atomic_fetch_add_explicit(&g_io_live_maps, 1u, memory_order_relaxed);
+    return p;
+}
+
+static void io_unmap(void *p, size_t n) {
+    if (p) {
+        if (munmap(p, n) != 0) { perror("munmap io_uring"); abort(); }
+        atomic_fetch_sub_explicit(&g_io_live_maps, 1u, memory_order_relaxed);
+    }
+}
+
+static void io_ring_close(KIoRing *u) {
+    io_unmap(u->sqe_map, u->sqe_len);
+    if (u->cq_map != u->sq_map) io_unmap(u->cq_map, u->cq_len);
+    io_unmap(u->sq_map, u->sq_len);
+    if (u->fd >= 0) close(u->fd);
+    *u = (KIoRing){.fd = -1};
+}
+
+static int io_ring_open(KReactor *r) {
+    KIoRing *u = &r->ring;
+    struct io_uring_params p = {0};
+    u->fd = (int)syscall(SYS_io_uring_setup, KRONOS_IO_DEPTH, &p);
+    if (u->fd < 0) return errno;
+    const unsigned need = IORING_FEAT_NODROP | IORING_FEAT_RW_CUR_POS | IORING_FEAT_FAST_POLL;
+    int error = EOPNOTSUPP;
+    if ((p.features & need) != need || !p.sq_entries || p.cq_entries < p.sq_entries) goto fail;
+    u->sq_len = p.sq_off.array + (size_t)p.sq_entries * sizeof(unsigned);
+    u->cq_len = p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
+    u->sqe_len = (size_t)p.sq_entries * sizeof(struct io_uring_sqe);
+    bool shared = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+    if (shared && u->sq_len < u->cq_len) u->sq_len = u->cq_len;
+    if (!(u->sq_map = io_map(u->fd, u->sq_len, IORING_OFF_SQ_RING))) goto syserr;
+    u->cq_map = shared ? u->sq_map : io_map(u->fd, u->cq_len, IORING_OFF_CQ_RING);
+    if (!u->cq_map || !(u->sqe_map = io_map(u->fd, u->sqe_len, IORING_OFF_SQES))) goto syserr;
+    char *sq = u->sq_map, *cq = u->cq_map;
+    u->sq_head = (unsigned *)(sq + p.sq_off.head);
+    u->sq_tail = (unsigned *)(sq + p.sq_off.tail);
+    u->sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask);
+    u->array   = (unsigned *)(sq + p.sq_off.array);
+    u->cq_head = (unsigned *)(cq + p.cq_off.head);
+    u->cq_tail = (unsigned *)(cq + p.cq_off.tail);
+    u->cq_mask = *(unsigned *)(cq + p.cq_off.ring_mask);
+    u->cqes    = (struct io_uring_cqe *)(cq + p.cq_off.cqes);
+    u->depth   = p.sq_entries;
+    /* Setup and enter may be filtered independently. Do not select a backend
+     * unless its completion fd and its submission syscall both work. */
+    long rc;
+    do { rc = syscall(SYS_io_uring_enter, u->fd, 0u, 0u, 0u, NULL, 0u); } while (rc < 0 && errno == EINTR);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = IO_CQ};
+    if (rc < 0 || epoll_ctl(r->epfd, EPOLL_CTL_ADD, u->fd, &ev) != 0) goto syserr;
+    return 0;
+syserr:
+    error = errno;
+fail:
+    io_ring_close(u);
+    return error;
+}
+
+/* One issuer, no SQPOLL. We synchronously hand off one SQE, NOT wait for its
+ * I/O. Limit outstanding SQEs to CQ capacity so a completion cannot be lost. */
+static int io_ring_submit(KIoRing *u, KIoReq *q) {
+    unsigned tail = __atomic_load_n(u->sq_tail, __ATOMIC_RELAXED);
+    unsigned i = tail & u->sq_mask;
+    struct io_uring_sqe *s = &((struct io_uring_sqe *)u->sqe_map)[i];
+    memset(s, 0, sizeof(*s));
+    s->opcode = q->op == KIO_READ ? IORING_OP_READ : q->op == KIO_WRITE ? IORING_OP_WRITE : IORING_OP_ACCEPT;
+    s->fd = q->fd;
+    s->addr = (uintptr_t)q->buf;
+    if (q->op == KIO_ACCEPT) {
+        s->addr2 = (uintptr_t)q->addrlen;
+        s->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+    } else {
+        s->off = UINT64_MAX; /* the open file description's current position */
+        s->len = (unsigned)q->len;
+    }
+    s->user_data = (uintptr_t)q;
+    u->array[i] = i;
+    __atomic_store_n(u->sq_tail, tail + 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        long rc = syscall(SYS_io_uring_enter, u->fd, 1u, 0u, 0u, NULL, 0u);
+        if (rc == 1 || __atomic_load_n(u->sq_head, __ATOMIC_ACQUIRE) == tail + 1u) {
+            ++u->busy;
+            return 0;
+        }
+        if (rc < 0 && errno == EINTR) continue;
+        int error = rc < 0 ? errno : EIO;
+        /* No SQPOLL or competing enter: the kernel did not consume this SQE. */
+        __atomic_store_n(u->sq_tail, tail, __ATOMIC_RELEASE);
+        return error;
+    }
+}
+#else
+static int io_ring_open(KReactor *r) { (void)r; return ENOSYS; }
+static void io_ring_close(KIoRing *u) { (void)u; }
+#endif
+
+static ssize_t io_perform(KIoReq *q, int fd) {
+    ssize_t n;
+    do {
+        if (q->socket_nowait && q->op == KIO_READ) n = recv(fd, q->buf, q->len, MSG_DONTWAIT);
+        else if (q->socket_nowait && q->op == KIO_WRITE) n = send(fd, q->buf, q->len, MSG_DONTWAIT);
+        else if (q->op == KIO_READ) n = read(fd, q->buf, q->len);
+        else if (q->op == KIO_WRITE) n = write(fd, q->buf, q->len);
+        else n = accept4(fd, q->buf, q->addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    return n >= 0 ? n : -errno;
+}
+
+static void *io_file_helper(void *arg) {
+    KReactor *r = arg;
+    sigset_t mask;
+    sigemptyset(&mask); sigaddset(&mask, SIGUSR1);
+    check_pthread(pthread_sigmask(SIG_BLOCK, &mask, NULL), "file helper signal mask");
+    for (;;) {
+        pthread_mutex_lock(&r->mu);
+        while (!r->jobs.head && !r->stop) pthread_cond_wait(&r->cv, &r->mu);
+        KIoReq *q = io_list_take(&r->jobs);
+        pthread_mutex_unlock(&r->mu);
+        if (!q) return NULL;
+        q->result = io_perform(q, q->fd);
+        pthread_mutex_lock(&r->mu);
+        io_list_put(&r->finished, q);
+        pthread_mutex_unlock(&r->mu);
+        io_ring_bell(r->bell);
+    }
+}
+
+static void io_init(KReactor *r, const char *mode) {
+    r->ring.fd = -1;
+    r->epfd = epoll_create1(EPOLL_CLOEXEC);
+    r->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = IO_BELL};
+    if (r->epfd < 0 || r->bell < 0 || epoll_ctl(r->epfd, EPOLL_CTL_ADD, r->bell, &ev) < 0) {
+        perror("initialize epoll/eventfd"); exit(EXIT_FAILURE);
+    }
+    check_pthread(pthread_mutex_init(&r->mu, NULL), "file mutex");
+    check_pthread(pthread_cond_init(&r->cv, NULL), "file condition");
+    if (strcmp(mode, "epoll")) {
+        int error = io_ring_open(r);
+        r->use_ring = !error;
+        if (error && !strcmp(mode, "uring")) {
+            errno = error; perror("required io_uring reactor"); exit(EXIT_FAILURE);
+        }
+    }
+}
+
+static void io_destroy(KReactor *r) {
+    /* Runtime drain must finish before workers, helpers or mappings disappear. */
+    if (r->pending || r->ring.busy || r->watches || r->file_jobs ||
+        r->completed != r->submitted) abort();
+    if (r->started) {
+        pthread_mutex_lock(&r->mu);
+        r->stop = true;
+        pthread_cond_signal(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        check_pthread(pthread_join(r->helper, NULL), "join file helper");
+    }
+    check_pthread(pthread_cond_destroy(&r->cv), "destroy file condition");
+    check_pthread(pthread_mutex_destroy(&r->mu), "destroy file mutex");
+    io_ring_close(&r->ring);
+    close(r->epfd);
+    close(r->bell);
+}
+
+static void io_finish(KronosWorker *w, KIoReq *q, ssize_t res) {
+    KReactor *r = &w->io;
+    if (q->watch >= 0) {
+        /* DEL before close even if another fd refers to the same open file. */
+        if (epoll_ctl(r->epfd, EPOLL_CTL_DEL, q->watch, NULL) != 0) abort();
+        close(q->watch);
+        --r->watches;
+        q->watch = -1;
+    }
+    --r->pending;
+    ++r->completed;
+    q->result = res;
+    if (res < 0) q->fiber->saved_errno = (int)-res;
+    /* Owner-local resume, also valid for strictly pinned fibers. Do not
+     * access q after publication: its storage belongs to the resumed frame. */
+    pinned_q_push_nopreempt(&w->pinned, q->fiber);
+}
+
+static void io_poll_op(KronosWorker *w, KIoReq *q) {
+    KReactor *r = &w->io;
+    ssize_t res = io_perform(q, q->watch < 0 ? q->fd : q->watch);
+    if (res != -EAGAIN && res != -EWOULDBLOCK) { io_finish(w, q, res); return; }
+    struct epoll_event ev = {.events = EPOLLONESHOT | (q->op == KIO_WRITE ? EPOLLOUT : EPOLLIN), .data.ptr = q};
+    if (q->watch >= 0) {
+        if (epoll_ctl(r->epfd, EPOLL_CTL_MOD, q->watch, &ev) != 0) io_finish(w, q, -errno);
+        return;
+    }
+    /* Distinct epoll keys permit concurrent reads, writes and accepts on the
+     * same caller fd. Never change flags on its shared open file description. */
+    int copy = fcntl(q->fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) { io_finish(w, q, -errno); return; }
+    if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, copy, &ev) != 0) {
+        int e = errno; close(copy); io_finish(w, q, -e); return;
+    }
+    q->watch = copy;
+    ++r->epoll_arms;
+    ++r->watches;
+}
+
+static void io_fallback(KronosWorker *w, KIoReq *q) {
+    KReactor *r = &w->io;
+    struct stat st;
+    if (fstat(q->fd, &st) < 0) { io_finish(w, q, -errno); return; }
+    if (S_ISREG(st.st_mode) && q->op != KIO_ACCEPT) {
+        if (!r->started) {
+            int rc = pthread_create(&r->helper, NULL, io_file_helper, r);
+            if (rc) { io_finish(w, q, -rc); return; }
+            r->started = true;
+        }
+        ++r->file_jobs; ++r->file_ops;
+        pthread_mutex_lock(&r->mu);
+        io_list_put(&r->jobs, q);
+        pthread_cond_signal(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return;
+    }
+    if (q->op == KIO_ACCEPT && !S_ISSOCK(st.st_mode)) { io_finish(w, q, -ENOTSOCK); return; }
+    if (S_ISBLK(st.st_mode)) { io_finish(w, q, -EOPNOTSUPP); return; }
+    int flags = fcntl(q->fd, F_GETFL);
+    if (flags < 0) { io_finish(w, q, -errno); return; }
+    if (!(flags & O_NONBLOCK)) {
+        if (S_ISSOCK(st.st_mode) && q->op != KIO_ACCEPT) q->socket_nowait = true;
+        else { io_finish(w, q, -EOPNOTSUPP); return; }
+    }
+    io_poll_op(w, q);
+}
+
+static void io_issue(KronosWorker *w, KIoReq *q) {
+#if KRONOS_HAVE_URING
+    KReactor *r = &w->io;
+    /* Spill rather than queue behind a full ring: all SQ credits could be
+     * held by readers waiting for the very writer we are about to submit. */
+    if (r->use_ring && r->ring.busy < r->ring.depth) {
+        int error = io_ring_submit(&r->ring, q);
+        if (!error) return;
+        /* Only an unconsumed SQE can reach here. No duplicate I/O on errors. */
+        if (error != EAGAIN && error != EBUSY) { io_finish(w, q, -error); return; }
+    }
+#endif
+    io_fallback(w, q);
+}
+
+static void io_service(KronosWorker *w, bool park) {
+    KReactor *r = &w->io;
+    if (park || r->watches || r->file_jobs) {
+        struct epoll_event events[32];
+        int n = epoll_wait(r->epfd, events, 32, park ? -1 : 0);
+        if (n < 0 && errno != EINTR) { perror("reactor epoll_wait"); abort(); }
+        for (int i = 0; i < n; ++i) {
+            if (events[i].data.u64 == IO_BELL) {
+                uint64_t value;
+                ssize_t nr;
+                do { nr = read(r->bell, &value, sizeof(value)); } while (nr < 0 && errno == EINTR);
+                if (nr != (ssize_t)sizeof(value) && !(nr < 0 && errno == EAGAIN)) abort();
+            } else if (events[i].data.u64 != IO_CQ) {
+                io_poll_op(w, events[i].data.ptr);
+            }
+        }
+        if (r->file_jobs) {
+            pthread_mutex_lock(&r->mu);
+            KIoList done = r->finished;
+            r->finished = (KIoList){0};
+            pthread_mutex_unlock(&r->mu);
+            KIoReq *q;
+            while ((q = io_list_take(&done))) { --r->file_jobs; io_finish(w, q, q->result); }
+        }
+    }
+#if KRONOS_HAVE_URING
+    KIoRing *u = &r->ring;
+    if (u->busy) {
+        unsigned head = __atomic_load_n(u->cq_head, __ATOMIC_RELAXED);
+        unsigned tail = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        while (head != tail) {
+            const struct io_uring_cqe *c = &u->cqes[head++ & u->cq_mask];
+            KIoReq *q = (KIoReq *)(uintptr_t)c->user_data;
+            int result = c->res;
+            --u->busy; ++r->cqes_seen;
+            if (result == -EAGAIN || result == -EOPNOTSUPP) io_fallback(w, q);
+            else io_finish(w, q, result);
+        }
+        __atomic_store_n(u->cq_head, head, __ATOMIC_RELEASE);
+    }
+#endif
+}
+
 static inline bool notify_parked_worker(KronosWorker *w) {
     uint32_t sleeping = 1u;
     if (atomic_load_explicit(&w->park_state, memory_order_acquire) == sleeping &&
         atomic_compare_exchange_strong_explicit(&w->park_state, &sleeping, 2u,
                                                 memory_order_acq_rel, memory_order_relaxed)) {
-        sys_futex(&w->park_state, FUTEX_WAKE_PRIVATE, 1u, NULL);
+        io_ring_bell(w->io.bell);
         return true;
     }
     return false;
@@ -4001,20 +4398,22 @@ static int kronos_current_core_id(void) {
     return id;
 }
 
-/* Runs immediately upon resuming any fiber to finish deferred requeue from 1-hop switch */
+static inline void worker_put_yielded(KronosWorker *w, KronosFiber *f) {
+    if (f->pinned_core >= 0) {
+        pinned_q_push_nopreempt(&w->pinned, f); /* already on its home worker */
+    } else {
+        if (UNLIKELY(!deque_push(&w->deque, f))) grq_push_nopreempt(&g_kern.global_rq, f);
+        kronos_wake_one(); /* publish before checking for parked thieves */
+    }
+}
+
+/* Publication must be on the NEW stack, after the old context is saved. */
 static inline void kronos_finish_prev_switch(KronosWorker *w) {
     if (UNLIKELY(w->post_action == POST_DIRECT_REQUEUE)) {
         KronosFiber *prev = w->post_fiber;
         w->post_action = POST_NONE;
         w->post_fiber  = NULL;
-        if (UNLIKELY(prev->pinned_core >= 0)) {
-            int dst = (int)prev->pinned_core % g_kern.num_cores;
-            pinned_q_push_nopreempt(&g_kern.workers[dst].pinned, prev);
-            (void)kronos_wake_worker(dst);
-        } else {
-            (void)grq_push_nopreempt(&g_kern.global_rq, prev);
-            kronos_wake_one();
-        }
+        worker_put_yielded(w, prev);
     }
 }
 
@@ -4026,23 +4425,76 @@ static inline void kronos_resume_fiber_epilogue(KronosFiber *f) {
     kronos_preempt_enable();
 }
 
-/* Both direct handoff and the scheduler must service all local sources. Two
- * yielding fibers must not keep picking each other while an inbox stays full. */
-static KronosFiber *worker_take_ready(KronosWorker *w) {
+/* Fiber-only, partial-I/O APIs. Keep fd and buffers valid until return. Use
+ * O_NONBLOCK streams/listeners for portability across backends. Successful
+ * calls preserve errno; errors return -1 with the OS error in fiber errno. */
+static ssize_t io_suspend(KIoOp op, int fd, void *buf, size_t len, socklen_t *addrlen) {
+    kronos_preempt_disable();
+    KronosWorker *w = kronos_self();
+    KronosFiber *f = w ? atomic_load_explicit(&w->current_fiber, memory_order_relaxed) : NULL;
+    if (!f) { KRONOS_ERRNO = EPERM; kronos_preempt_enable(); return -1; }
+    /* Normal cooperative switches preserve ABI control registers. The I/O
+     * API also preserves x87 data/status and MXCSR sticky exceptions, even
+     * if unrelated fibers use the FPU while this request is outstanding. */
+    struct { _Alignas(16) unsigned char image[512]; } fp;
+    __asm__ volatile("fxsave64 %0" : "=m"(fp) :: "memory");
+    KIoReq q = {.fiber=f, .op=op, .fd=fd, .buf=buf, .addrlen=addrlen, .watch=-1,
+                .len=len < 0x7ffff000u ? len : 0x7ffff000u}; /* Linux MAX_RW_COUNT */
+    f->saved_errno = KRONOS_ERRNO;
+    f->saved_preempt = kronos_preempt_read_word() & KRONOS_PREEMPT_MASK;
+    atomic_store_explicit(&w->in_preemptible, 0, memory_order_relaxed);
+    w->post_action = POST_IO;
+    w->post_io = &q;
+    kronos_ctx_to_sched(&f->ctx, &w->sched_ctx);
+    kronos_resume_fiber_epilogue(f);
+    __asm__ volatile("fxrstor64 %0" :: "m"(fp) : "memory", "st", "st(1)", "st(2)", "st(3)",
+                     "st(4)", "st(5)", "st(6)", "st(7)", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+                     "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    return q.result < 0 ? -1 : q.result;
+}
+
+static ssize_t kronos_async_read(int fd, void *buf, size_t len) {
+    return io_suspend(KIO_READ, fd, buf, len, NULL);
+}
+static ssize_t kronos_async_write(int fd, const void *buf, size_t len) {
+    return io_suspend(KIO_WRITE, fd, (void *)buf, len, NULL);
+}
+static int kronos_async_accept(int fd, struct sockaddr *addr, socklen_t *len) {
+    return (int)io_suspend(KIO_ACCEPT, fd, addr, 0, len);
+}
+
+/* Periodically take the oldest local entry too: two LIFO yielders must not
+ * monopolize the bottom while an older fiber is stranded at the top. */
+static KronosFiber *worker_take_fair(KronosWorker *w) {
     unsigned src = w->next_source;
     for (unsigned i = 0; i < 5; ++i) {
         KronosFiber *f;
         switch (src) {
-        case 0: f = pinned_q_pop_nopreempt(&w->pinned); break;
-        case 1: f = inbox_pop_nopreempt(&w->inbox); break;
-        case 2: f = deque_pop(&w->deque); break;
-        case 3: f = grq_pop_ring(&g_kern.global_rq); break;
-        default: f = grq_pop_overflow(&g_kern.global_rq); break;
+        case 0: f = inbox_pop_nopreempt(&w->inbox); break;
+        case 1: f = grq_pop_ring(&g_kern.global_rq); break;
+        case 2: f = grq_pop_overflow(&g_kern.global_rq); break;
+        case 3: f = NULL; (void)deque_steal_ex(&w->deque, &f); break;
+        default: f = pinned_q_pop_nopreempt(&w->pinned); break;
         }
         if (++src == 5) src = 0;
         if (f) { w->next_source = src; return f; }
     }
     return NULL;
+}
+
+static inline KronosFiber *worker_take_ready(KronosWorker *w, bool on_scheduler) {
+    if (UNLIKELY(++w->dispatch_ticks >= KRONOS_FAIR_INTERVAL)) {
+        /* Never run a reactor callback on a user's stack/FP environment. */
+        if (!on_scheduler && w->io.pending) return NULL;
+        w->dispatch_ticks = 0;
+        return worker_take_fair(w);
+    }
+    KronosFiber *f = pinned_q_pop_nopreempt(&w->pinned);
+    if (!f) f = deque_pop(&w->deque);
+    if (!f) f = inbox_pop_nopreempt(&w->inbox);
+    if (!f) f = grq_pop_ring(&g_kern.global_rq);
+    if (!f) f = grq_pop_overflow(&g_kern.global_rq);
+    return f;
 }
 
 static void kronos_yield(void) {
@@ -4062,7 +4514,7 @@ static void kronos_yield(void) {
     f->saved_errno   = KRONOS_ERRNO;
     f->saved_preempt = saved_p;
 
-    KronosFiber *next = worker_take_ready(w);
+    KronosFiber *next = worker_take_ready(w, false);
 
     if (next != NULL) {
         w->post_action = POST_DIRECT_REQUEUE;
@@ -4624,7 +5076,8 @@ static void *kronos_worker_main(void *arg) {
     int max_spin         = (g_kern.num_cores > 1) ? ((g_kern.num_cores / 2 > 4) ? 4 : (g_kern.num_cores / 2)) : 1;
 
     while (!atomic_load_explicit(&g_kern.shutdown, memory_order_acquire)) {
-        KronosFiber *f = worker_take_ready(w);
+        if (UNLIKELY(w->io.pending)) io_service(w, false);
+        KronosFiber *f = worker_take_ready(w, true);
         if (next_fiber) {
             if (!f && (++next_streak & 31u) == 0u) f = worker_try_steal(w, g_kern.num_cores);
             if (!f) {
@@ -4676,13 +5129,8 @@ static void *kronos_worker_main(void *arg) {
                            !inbox_has_item(&w->inbox) &&
                            !grq_has_item(&g_kern.global_rq))) {
                     next_fiber = w->post_fiber;
-                } else if (UNLIKELY(w->post_fiber->pinned_core >= 0)) {
-                    int dst = (int)w->post_fiber->pinned_core % g_kern.num_cores;
-                    pinned_q_push_nopreempt(&g_kern.workers[dst].pinned, w->post_fiber);
-                    (void)kronos_wake_worker(dst);
                 } else {
-                    grq_push_nopreempt(&g_kern.global_rq, w->post_fiber);
-                    kronos_wake_one();
+                    worker_put_yielded(w, w->post_fiber);
                 }
                 break;
             case POST_PREEMPT_REQUEUE:
@@ -4692,8 +5140,15 @@ static void *kronos_worker_main(void *arg) {
                 pinned_q_push_nopreempt(&w->pinned, w->post_fiber);
                 break;
             case POST_DIRECT_REQUEUE:
-                kronos_requeue_fiber(w->post_fiber);
+                worker_put_yielded(w, w->post_fiber);
                 break;
+            case POST_IO: {
+                KIoReq *q = w->post_io;
+                w->post_io = NULL;
+                ++w->io.pending; ++w->io.submitted;
+                io_issue(w, q);
+                break;
+            }
             case POST_UNLOCK_CSPIN:
                 cspin_unlock(w->post_cspin);
                 break;
@@ -4731,8 +5186,8 @@ static void *kronos_worker_main(void *arg) {
                 if (!atomic_load_explicit(&g_kern.shutdown, memory_order_acquire) &&
                     atomic_load_explicit(&w->park_state, memory_order_acquire) == 1u &&
                     !kronos_any_work_visible(w->id)) {
-                    long fret = sys_futex(&w->park_state, FUTEX_WAIT_PRIVATE, 1u, NULL);
-                    if (fret != -EAGAIN) stat_inc(&w->stat_futex_sleeps);
+                    io_service(w, true);
+                    stat_inc(&w->stat_reactor_parks);
                 }
                 atomic_store_explicit(&w->park_state, 0u, memory_order_release);
                 atomic_fetch_sub_explicit(&g_kern.sleeping_workers, 1, memory_order_release);
@@ -4838,6 +5293,11 @@ static void kronos_init(int num_cores, uint64_t quantum_us) {
     g_kern.workers = (KronosWorker *)xaligned_alloc(64, (size_t)g_kern.num_cores * sizeof(KronosWorker));
     memset(g_kern.workers, 0, (size_t)g_kern.num_cores * sizeof(KronosWorker));
 
+    const char *mode = getenv("KRONOS_IO_BACKEND");
+    if (!mode) mode = "auto";
+    if (strcmp(mode, "auto") && strcmp(mode, "uring") && strcmp(mode, "epoll")) {
+        fprintf(stderr, "KRONOS_IO_BACKEND must be auto, uring or epoll\n"); exit(EXIT_FAILURE);
+    }
     for (int i = 0; i < g_kern.num_cores; i++) {
         int slot = i % g_cpu.probed_cpus;
         KronosWorker *w = &g_kern.workers[i];
@@ -4861,7 +5321,8 @@ static void kronos_init(int num_cores, uint64_t quantum_us) {
         atomic_init(&w->stat_steals, 0ULL);
         atomic_init(&w->stat_preemptions, 0ULL);
         atomic_init(&w->stat_deferred_preempts, 0ULL);
-        atomic_init(&w->stat_futex_sleeps, 0ULL);
+        atomic_init(&w->stat_reactor_parks, 0ULL);
+        io_init(&w->io, mode);
     }
     /* A worker can steal and inspect peer topology on its very first turn. */
     for (int i = 0; i < g_kern.num_cores; i++) {
@@ -4906,7 +5367,7 @@ static void kronos_shutdown(void) {
     atomic_store_explicit(&g_kern.shutdown, 1, memory_order_release);
     for (int i = 0; i < g_kern.num_cores; i++) {
         atomic_store_explicit(&g_kern.workers[i].park_state, 2u, memory_order_seq_cst);
-        sys_futex(&g_kern.workers[i].park_state, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+        io_ring_bell(g_kern.workers[i].io.bell);
     }
 
     for (int i = 0; i < g_kern.num_cores; i++) {
@@ -4919,6 +5380,7 @@ static void kronos_shutdown(void) {
     for (int i = 0; i < g_kern.num_cores; i++) {
         KronosWorker *w = &g_kern.workers[i];
         KronosFiber *f;
+        io_destroy(&w->io);
         while ((f = pinned_q_pop_nopreempt(&w->pinned)) != NULL) fiber_destroy_raw(f);
         while ((f = inbox_pop(&w->inbox)) != NULL) fiber_destroy_raw(f);
         while ((f = deque_pop(&w->deque)) != NULL) fiber_destroy_raw(f);
@@ -6276,6 +6738,28 @@ static size_t kbpf_cmp_byte_len(const KBpfInsn *in) {
     return (k_hw_reg[in->dst] == 0) ? 6 : 7;
 }
 
+/* Return the peephole count. Both sizing the fused pair and emitting it use
+ * this encoder: REX, accumulator-immediate and XOR-zero have different sizes. */
+static int kbpf_emit_and(JitBuf *j, const KBpfInsn *in) {
+    uint8_t hd = k_hw_reg[in->dst], hs = k_hw_reg[in->src];
+    if (in->op == KOP_AND_REG) {
+        emit8(j, jit_rex(1, hs, 0, hd)); emit8(j, 0x21); emit8(j, jit_modrm(3, hs, hd));
+        return 0;
+    }
+    if (in->imm32 == -1) return 1; /* identity, emits NO flags */
+    if (in->imm32 == 0) { emit_xor_zero32(j, hd); return 1; }
+    if (in->imm32 < 0) { emit_alu_imm64(j, 4, hd, in->imm32); return 0; }
+    if (hd >= 8) emit8(j, jit_rex(0, 0, 0, hd));
+    if (in->imm32 <= 127) {
+        emit8(j, 0x83); emit8(j, jit_modrm(3, 4, hd)); emit8(j, (uint8_t)in->imm32);
+    } else if (hd == 0) {
+        emit8(j, 0x25); emit32(j, (uint32_t)in->imm32);
+    } else {
+        emit8(j, 0x81); emit8(j, jit_modrm(3, 4, hd)); emit32(j, (uint32_t)in->imm32);
+    }
+    return 1;
+}
+
 static inline void emit_jcc_erratum_guard(JitBuf *jb, size_t insn_bytes, int *pads) {
     if (!g_cpu.is_intel) return;
     size_t start = jb->len;
@@ -6334,12 +6818,22 @@ static void kbpf_emit_pass(const KBpfInsn *prog, int n, uint32_t caps,
 
         const KBpfInsn *in = &prog[pc];
 
-        if ((in->op == KOP_CMP_REG || in->op == KOP_CMP_IMM) &&
-            pc + 1 < n && an->reachable[pc + 1] && !an->dead[pc + 1] &&
-            !an->is_jump_target[pc + 1] && kbpf_is_jcc(prog[pc + 1].op)) {
-            int j_back = bounded_loop && (prog[pc + 1].imm32 < pc + 1);
-            size_t jlen = j_back ? 2u : (is_short[pc + 1] ? 2u : 6u);
-            emit_jcc_erratum_guard(jb, kbpf_cmp_byte_len(in) + jlen, &jcc_pads);
+        bool and_cmp0 = (in->op == KOP_AND_REG || (in->op == KOP_AND_IMM && in->imm32 != -1)) &&
+            pc + 1 < n && an->reachable[pc+1] && !an->dead[pc+1] && !an->is_jump_target[pc+1] &&
+            prog[pc+1].op == KOP_CMP_IMM && prog[pc+1].dst == in->dst && prog[pc+1].imm32 == 0;
+        int branch = pc + (and_cmp0 ? 2 : 1);
+        if ((and_cmp0 || in->op == KOP_CMP_REG || in->op == KOP_CMP_IMM) &&
+            branch < n && an->reachable[branch] && !an->dead[branch] &&
+            !an->is_jump_target[branch] && kbpf_is_jcc(prog[branch].op)) {
+            bool back = bounded_loop && prog[branch].imm32 < branch;
+            size_t jlen = (back || is_short[branch]) ? 2u : 6u;
+            size_t prefix;
+            if (and_cmp0) {
+                JitBuf measured = {.cap = 16};
+                (void)kbpf_emit_and(&measured, in);
+                prefix = measured.len;
+            } else prefix = kbpf_cmp_byte_len(in);
+            emit_jcc_erratum_guard(jb, prefix + jlen, &jcc_pads);
             prev_fused_jcc = 1;
         } else {
             if (!prev_fused_jcc) {
@@ -6541,42 +7035,10 @@ static void kbpf_emit_pass(const KBpfInsn *prog, int n, uint32_t caps,
             emit8(jb, 0xF3); emit8(jb, jit_rex(1, hd, 0, hs));
             emit8(jb, 0x0F); emit8(jb, 0xBC); emit8(jb, jit_modrm(3, hd, hs));
             break;
-        case KOP_AND_REG:
-            emit8(jb, jit_rex(1, hs, 0, hd)); emit8(jb, 0x21); emit8(jb, jit_modrm(3, hs, hd));
-            /* Fuse AND_REG hd, hs + CMP_IMM hd, 0 (AND already sets exact ZF/SF/OF=0/CF=0!) */
-            if (pc + 1 < n && an->reachable[pc + 1] && !an->dead[pc + 1] && !an->is_jump_target[pc + 1] &&
-                prog[pc + 1].op == KOP_CMP_IMM && prog[pc + 1].dst == in->dst &&
-                prog[pc + 1].imm32 == 0) {
-                pc_off[pc + 1] = jb->len; pc++; peephole++;
-            }
+        case KOP_AND_REG: case KOP_AND_IMM:
+            peephole += kbpf_emit_and(jb, in);
+            if (and_cmp0) { pc_off[++pc] = jb->len; ++peephole; }
             break;
-        case KOP_AND_IMM: {
-            int emitted_flags = 1;
-            if (in->imm32 == -1) {
-                peephole++;
-                emitted_flags = 0; /* No instruction emitted -> flags NOT set for dst! */
-            } else if (in->imm32 == 0) {
-                emit_xor_zero32(jb, hd); peephole++;
-            } else if (in->imm32 > 0) {
-                if (hd >= 8) emit8(jb, jit_rex(0, 0, 0, hd));
-                if (in->imm32 <= 127) {
-                    emit8(jb, 0x83); emit8(jb, jit_modrm(3, 4, hd)); emit8(jb, (uint8_t)in->imm32);
-                } else if (hd == 0) {
-                    emit8(jb, 0x25); emit32(jb, (uint32_t)in->imm32);
-                } else {
-                    emit8(jb, 0x81); emit8(jb, jit_modrm(3, 4, hd)); emit32(jb, (uint32_t)in->imm32);
-                }
-                peephole++;
-            } else {
-                emit_alu_imm64(jb, 4, hd, in->imm32);
-            }
-            if (emitted_flags && pc + 1 < n && an->reachable[pc + 1] && !an->dead[pc + 1] &&
-                !an->is_jump_target[pc + 1] && prog[pc + 1].op == KOP_CMP_IMM &&
-                prog[pc + 1].dst == in->dst && prog[pc + 1].imm32 == 0) {
-                pc_off[pc + 1] = jb->len; pc++; peephole++;
-            }
-            break;
-        }
         case KOP_OR_REG:
             emit8(jb, jit_rex(1, hs, 0, hd)); emit8(jb, 0x09); emit8(jb, jit_modrm(3, hs, hd));
             break;
@@ -10557,7 +11019,7 @@ static void run_stage5_telemetry_hud(void) {
         tot_steal += stat_load(&w->stat_steals);
         tot_pre   += stat_load(&w->stat_preemptions);
         tot_def   += stat_load(&w->stat_deferred_preempts);
-        tot_sleep += stat_load(&w->stat_futex_sleeps);
+        tot_sleep += stat_load(&w->stat_reactor_parks);
         if (sw > max_sw) max_sw = sw;
     }
 
@@ -10572,13 +11034,13 @@ static void run_stage5_telemetry_hud(void) {
     g_tel.tot_steals          = tot_steal;
     g_tel.tot_preempts        = tot_pre;
     g_tel.tot_ipis            = tot_ipi;
-    g_tel.tot_futex           = tot_sleep;
+    g_tel.tot_reactor_parks   = tot_sleep;
     g_tel.timer_wakeups       = tw;
     g_tel.timer_jitter_avg_us = (tw > 0) ? ((double)tj_sum / (double)tw / 1e3) : 0.0;
     g_tel.timer_jitter_max_us = (double)tj_max / 1e3;
 
     KPRINTF("  %-10s %-7s %7s %10s %9s %7s %7s %6s  %s\n",
-            "vCore/CPU", "NUMA/L3", "Fibers", "CtxSwitch", "1HopDir", "Stolen", "Preempt", "Futex", "Activity Load Bar");
+            "vCore/CPU", "NUMA/L3", "Fibers", "CtxSwitch", "1HopDir", "Stolen", "Preempt", "Parks", "Activity Load Bar");
     KPRINTF("  %s────────── ─────── ─────── ────────── ───────── ─────── ─────── ──────  ────────────────────%s\n",
             C_DIM, C_RST);
 
@@ -10592,7 +11054,7 @@ static void run_stage5_telemetry_hud(void) {
                 stat_load(&w->stat_executed), sw,
                 stat_load(&w->stat_direct_switches),
                 stat_load(&w->stat_steals), stat_load(&w->stat_preemptions),
-                stat_load(&w->stat_futex_sleeps), C_CYAN);
+                stat_load(&w->stat_reactor_parks), C_CYAN);
         if (g_out_mode == OUT_PRETTY) {
             for (int b = 0; b < bar; b++) printf("█");
             printf("%s", C_DIM);
@@ -10606,6 +11068,195 @@ static void run_stage5_telemetry_hud(void) {
             C_BOLD, C_RST, tot_exec, tot_sw, tot_dir, tot_steal, tot_pre, tot_sleep);
     KPRINTF("  IPIs: %" PRIu64 " | Deferred Resched: %" PRIu64 " | Timers: %" PRIu64 " (avg jitter %.1f us, max %.1f us)\n",
             tot_ipi, tot_def, tw, g_tel.timer_jitter_avg_us, g_tel.timer_jitter_max_us);
+}
+
+/* --- Stage 6: asynchronous streams, accept backpressure, files and lifetime --- */
+#define IO_TEST_BYTES 65537u
+#define IO_ACCEPTS (KRONOS_IO_DEPTH + 9u)
+_Static_assert(IO_ACCEPTS < 64u, "accept identity bitmap");
+
+typedef struct {
+    KronosLatch *done, *armed;
+    int fd, errors;
+    unsigned id;
+    size_t moved;
+    _Atomic uint64_t *seen;
+} IoTest;
+
+static unsigned char io_test_byte(unsigned id, size_t i) {
+    return (unsigned char)((i * 37u) ^ (i >> 8) ^ (id * 19u));
+}
+
+static void io_test_reader(void *arg) {
+    IoTest *a = arg;
+    unsigned char buf[997];
+    uint32_t mx = kronos_mxcsr_get(), wanted = 0x3fa1u;
+    uint16_t fc = kronos_fcw_get(), wanted_fc = 0x077fu;
+    kronos_mxcsr_set(wanted); kronos_fcw_set(wanted_fc);
+    latch_done(a->armed);
+    for (;;) {
+        KRONOS_ERRNO = 321;
+        ssize_t n = kronos_async_read(a->fd, buf, sizeof(buf));
+        if (n < 0) { ++a->errors; break; }
+        if (KRONOS_ERRNO != 321 || kronos_mxcsr_get() != wanted || kronos_fcw_get() != wanted_fc) ++a->errors;
+        if (!n) break;
+        for (ssize_t i = 0; i < n; ++i, ++a->moved)
+            if (buf[i] != io_test_byte(a->id, a->moved)) ++a->errors;
+    }
+    if (a->moved != IO_TEST_BYTES) ++a->errors;
+    kronos_mxcsr_set(mx); kronos_fcw_set(fc);
+    close(a->fd);
+    latch_done(a->done);
+}
+
+static void io_test_writer(void *arg) {
+    IoTest *a = arg;
+    unsigned char buf[8192];
+    while (a->moved < IO_TEST_BYTES) {
+        size_t n = IO_TEST_BYTES - a->moved;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        for (size_t i = 0; i < n; ++i) buf[i] = io_test_byte(a->id, a->moved + i);
+        KRONOS_ERRNO = 654;
+        ssize_t sent = kronos_async_write(a->fd, buf, n);
+        if (sent <= 0 || (size_t)sent > n) { ++a->errors; break; }
+        if (KRONOS_ERRNO != 654) ++a->errors;
+        a->moved += (size_t)sent;
+        if (a->id == 0 && a->moved == (size_t)sent && g_kern.preempt_supported) {
+            /* Other streams/listeners remain live. No voluntary yield in the
+             * canary: returning to a peer needs a real scheduling interrupt. */
+            uint32_t before = kronos_current_fiber_preempt_hits();
+            uint64_t until = deadline_after_ns(monotonic_ns(), UINT64_C(2000000000));
+            do { (void)kronos_preempt_canary_sse2(1234, 100000); }
+            while (kronos_current_fiber_preempt_hits() == before && monotonic_ns() < until);
+        }
+    }
+    close(a->fd); /* EOF for the reader */
+    latch_done(a->done);
+}
+
+static void io_test_acceptor(void *arg) {
+    IoTest *a = arg;
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof(peer);
+    latch_done(a->armed);
+    KRONOS_ERRNO = 789;
+    int fd = kronos_async_accept(a->fd, (struct sockaddr *)&peer, &plen);
+    if (fd < 0) ++a->errors;
+    else {
+        if (KRONOS_ERRNO != 789 || !(fcntl(fd, F_GETFD) & FD_CLOEXEC) || !(fcntl(fd, F_GETFL) & O_NONBLOCK)) ++a->errors;
+        unsigned char id = 0;
+        if (kronos_async_read(fd, &id, 1) != 1 || id >= IO_ACCEPTS) ++a->errors;
+        else if (atomic_fetch_or(a->seen, UINT64_C(1) << id) & (UINT64_C(1) << id)) ++a->errors;
+        close(fd);
+    }
+    latch_done(a->done);
+}
+
+static void io_test_file(void *arg) {
+    IoTest *a = arg;
+    unsigned char data[257], got[257];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = io_test_byte(99, i);
+    if (kronos_async_write(a->fd, data, sizeof(data)) != (ssize_t)sizeof(data) || lseek(a->fd, 0, SEEK_SET) != 0 ||
+        kronos_async_read(a->fd, got, sizeof(got)) != (ssize_t)sizeof(got) || memcmp(data, got, sizeof(data)) ||
+        kronos_async_read(a->fd, got, 1) != 0 || kronos_async_write(a->fd, data, 0) != 0) ++a->errors;
+    if (kronos_async_read(-1, got, 1) != -1 || KRONOS_ERRNO != EBADF) ++a->errors;
+    close(a->fd);
+    latch_done(a->done);
+}
+
+static int io_fd_count(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = -1; /* exclude opendir's own fd */
+    struct dirent *e;
+    while ((e = readdir(d))) if (e->d_name[0] != '.') ++n;
+    closedir(d);
+    return n;
+}
+
+static uint64_t io_async_count(void) {
+    uint64_t n = 0;
+    for (int i = 0; i < g_kern.num_cores; ++i) {
+        KronosWorker *w = &g_kern.workers[i];
+        n += stat_load(&w->stat_preemptions) - stat_load(&w->stat_deferred_preempts);
+    }
+    return n;
+}
+
+static void run_stage6_io(void) {
+    print_stage(6, "ASYNC I/O: BACKPRESSURE, CONCURRENT ACCEPT, FILE I/O, PREEMPTION");
+    kronos_quiesce_in_flight();
+    int before_fds = io_fd_count();
+    uint64_t before_pre = io_async_count();
+    int p = g_kern.num_cores < 8 ? g_kern.num_cores : 8, streams = 2*p;
+    IoTest readers[16] = {{0}}, writers[16] = {{0}}, acceptors[IO_ACCEPTS] = {{0}};
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    socklen_t alen = sizeof(addr);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(sa_family_t)) != 0 ||
+        getsockname(listener, (struct sockaddr *)&addr, &alen) != 0 || listen(listener, (int)IO_ACCEPTS) != 0) {
+        perror("stage 6 local listener"); exit(EXIT_FAILURE);
+    }
+    KronosLatch armed, done;
+    latch_init(&armed, IO_ACCEPTS + (unsigned)streams);
+    latch_init(&done, IO_ACCEPTS + 2u*(unsigned)streams + 1u);
+    _Atomic uint64_t seen = 0;
+    for (unsigned i = 0; i < IO_ACCEPTS; ++i) {
+        acceptors[i] = (IoTest){.fd=listener, .done=&done, .armed=&armed, .seen=&seen};
+        kronos_enqueue_fiber(kronos_prepare_fiber(io_test_acceptor, &acceptors[i], 1, 0));
+    }
+    for (int i = 0; i < streams; ++i) {
+        int sv[2], snd = 2048;
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0 ||
+            setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd)) != 0) { perror("stage 6 socketpair"); exit(EXIT_FAILURE); }
+        readers[i] = (IoTest){.fd=sv[0], .done=&done, .armed=&armed, .id=(unsigned)i};
+        writers[i] = (IoTest){.fd=sv[1], .done=&done, .id=(unsigned)i};
+        kronos_enqueue_fiber(kronos_prepare_fiber(io_test_reader, &readers[i], 1, i % p));
+    }
+    /* More waiting acceptors than ring credits, on one listener and worker.
+     * Excess requests must remain serviceable without tying up that worker. */
+    latch_wait(&armed);
+    for (int i = 0; i < streams; ++i)
+        kronos_enqueue_fiber(kronos_prepare_fiber(io_test_writer, &writers[i], 1, (i+1) % p));
+    for (unsigned char i = 0; i < IO_ACCEPTS; ++i) {
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&addr, alen) != 0 || send(fd, &i, 1, MSG_NOSIGNAL) != 1) {
+            perror("stage 6 local client"); exit(EXIT_FAILURE);
+        }
+        close(fd);
+    }
+    char path[] = "/tmp/kronos-io-XXXXXX";
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd < 0 || unlink(path) != 0) { perror("stage 6 tempfile"); exit(EXIT_FAILURE); }
+    IoTest file = {.fd=fd, .done=&done};
+    kronos_enqueue_fiber(kronos_prepare_fiber(io_test_file, &file, 1, 0));
+    latch_wait(&done);
+    kronos_quiesce_in_flight();
+    close(listener);
+    int errors = file.errors;
+    for (unsigned i = 0; i < IO_ACCEPTS; ++i) errors += acceptors[i].errors;
+    if (atomic_load(&seen) != (UINT64_C(1) << IO_ACCEPTS)-1u) ++errors;
+    for (int i = 0; i < streams; ++i) {
+        errors += writers[i].errors + readers[i].errors;
+        if (writers[i].moved != IO_TEST_BYTES) ++errors;
+        g_tel.io_bytes += readers[i].moved;
+    }
+    g_tel.io_async_preempts = io_async_count() - before_pre;
+    if (g_kern.preempt_supported && !g_tel.io_async_preempts) ++errors;
+    for (int i = 0; i < g_kern.num_cores; ++i) {
+        KReactor *r = &g_kern.workers[i].io;
+        g_tel.io_ring_workers += r->use_ring;
+        g_tel.io_submitted += r->submitted; g_tel.io_completed += r->completed;
+        g_tel.io_cqes += r->cqes_seen; g_tel.io_epoll_arms += r->epoll_arms; g_tel.io_file_ops += r->file_ops;
+        if (r->submitted != r->completed || r->pending || r->ring.busy || r->watches || r->file_jobs) ++errors;
+    }
+    if (before_fds < 0 || io_fd_count() != before_fds) ++errors;
+    g_tel.io_errors = errors;
+    if (errors) atomic_fetch_add(&g_failures, 1);
+    KPRINTF("  uring workers=%u/%d, CQEs=%" PRIu64 ", epoll arms=%" PRIu64 ", file offloads=%" PRIu64 "\n",
+            g_tel.io_ring_workers, g_kern.num_cores, g_tel.io_cqes, g_tel.io_epoll_arms, g_tel.io_file_ops);
+    KPRINTF("  bytes=%" PRIu64 ", completions=%" PRIu64 "/%" PRIu64 ", async preempts=%" PRIu64 ", errors=%d [%s]\n",
+            g_tel.io_bytes, g_tel.io_completed, g_tel.io_submitted, g_tel.io_async_preempts, errors, errors ? "FAIL" : "PASS");
 }
 
 static void emit_json_escaped(const char *s) {
@@ -10626,6 +11277,13 @@ static void emit_structured_telemetry(int fails) {
         emit_json_escaped(g_cpu.brand);
         printf(",\n  \"vendor\": ");
         emit_json_escaped(g_cpu.vendor);
+        printf(",\n  \"io_uring_workers\": %u, \"io_async_enabled\": %s, \"io_submitted\": %" PRIu64
+               ", \"io_completed\": %" PRIu64 ", \"io_bytes\": %" PRIu64 ", \"io_async_preempts\": %" PRIu64
+               ", \"io_cqes\": %" PRIu64 ", \"io_epoll_arms\": %" PRIu64 ", \"io_file_ops\": %" PRIu64
+               ", \"io_fd_delta\": %d, \"io_ring_maps_live\": %u, \"io_errors\": %d",
+               g_tel.io_ring_workers, g_kern.preempt_supported ? "true" : "false", g_tel.io_submitted, g_tel.io_completed,
+               g_tel.io_bytes, g_tel.io_async_preempts, g_tel.io_cqes, g_tel.io_epoll_arms, g_tel.io_file_ops,
+               g_tel.io_fd_delta, atomic_load(&g_io_live_maps), g_tel.io_errors);
         printf(",\n"
                "  \"cores\": %d,\n"
                "  \"numa_nodes\": %d,\n"
@@ -10659,7 +11317,8 @@ static void emit_structured_telemetry(int fails) {
                "  \"tot_steals\": %" PRIu64 ",\n"
                "  \"tot_preempts\": %" PRIu64 ",\n"
                "  \"tot_ipis\": %" PRIu64 ",\n"
-               "  \"tot_futex_sleeps\": %" PRIu64 ",\n"
+               "  \"tot_futex_sleeps\": 0,\n" /* legacy worker park counter */
+               "  \"tot_reactor_parks\": %" PRIu64 ",\n"
                "  \"timer_wakeups\": %" PRIu64 ",\n"
                "  \"timer_jitter_avg_us\": %.2f,\n"
                "  \"timer_jitter_max_us\": %.2f,\n"
@@ -10675,7 +11334,7 @@ static void emit_structured_telemetry(int fails) {
                g_tel.gemm_peak_gflops, g_tel.gemm_med_gflops, g_tel.gemm_fpc,
                g_tel.gemm_eff_pct, g_tel.gemm_ipc, g_tel.gemm_turbo_ghz,
                g_tel.tot_fibers, g_tel.tot_switches, g_tel.tot_direct, g_tel.tot_steals,
-               g_tel.tot_preempts, g_tel.tot_ipis, g_tel.tot_futex,
+               g_tel.tot_preempts, g_tel.tot_ipis, g_tel.tot_reactor_parks,
                g_tel.timer_wakeups, g_tel.timer_jitter_avg_us, g_tel.timer_jitter_max_us,
                fails);
     } else if (g_out_mode == OUT_CSV) {
@@ -10710,6 +11369,7 @@ static int parse_u64_arg(const char *flag, const char *s, uint64_t *out) {
 int main(int argc, char **argv) {
     g_use_color = isatty(STDOUT_FILENO) && (getenv("NO_COLOR") == NULL);
 
+    int io_only = 0;
     int req_cores = 0;
     int gemm_dim  = 1024;
     uint64_t quantum_us = 1000;
@@ -10750,6 +11410,8 @@ int main(int argc, char **argv) {
                         req_gemm_kernel);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--io-only") == 0) {
+            io_only = 1;
         } else if (strcmp(argv[i], "--no-color") == 0) {
             g_use_color = 0;
         } else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--csv") == 0) {
@@ -10762,7 +11424,7 @@ int main(int argc, char **argv) {
             g_use_color = 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("Usage: %s [--cores N (1..%d)] [--gemm N (64..8192)] [--quantum-us Q (200..100000)]\n"
-                   "       [--gemm-kernel auto|avx512|avx512-9x48|avx2|scalar] [--no-color] [--json|--csv]\n",
+                   "       [--gemm-kernel auto|avx512|avx512-9x48|avx2|scalar] [--no-color] [--io-only] [--json|--csv]\n",
                    argv[0], KRONOS_MAX_CORES);
             return 0;
         } else {
@@ -10771,6 +11433,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    int initial_fds = io_fd_count();
     print_banner();
 
     print_stage(0, "SILICON, FULL-CORE HYBRID ISA-INTERSECT, NUMA/L3 TOPOLOGY & PEAK PROBE");
@@ -10822,18 +11485,26 @@ int main(int argc, char **argv) {
                 C_YEL, C_RST);
     }
 
-    run_stage1_slab();
-    run_stage2_scheduler_and_preemption();
-    run_stage3_jit();
-    run_stage4_gemm(gemm_dim, req_gemm_kernel);
-    run_stage5_telemetry_hud();
-
+    if (!io_only) {
+        run_stage1_slab();
+        run_stage2_scheduler_and_preemption();
+        run_stage3_jit();
+        run_stage4_gemm(gemm_dim, req_gemm_kernel);
+        run_stage5_telemetry_hud();
+    }
+    run_stage6_io();
     kronos_shutdown();
+    int final_fds = io_fd_count();
+    g_tel.io_fd_delta = final_fds - initial_fds;
+    if (final_fds < 0 || initial_fds < 0 || g_tel.io_fd_delta || atomic_load(&g_io_live_maps)) {
+        ++g_tel.io_errors;
+        atomic_fetch_add(&g_failures, 1);
+    }
     int fails = atomic_load(&g_failures);
     emit_structured_telemetry(fails);
 
     if (fails == 0) {
-        KPRINTF("\n%s%s[KRONOS-X v5.0] All 5 kernel stages verified with 0 failures. Clean shutdown complete.%s\n\n",
+        KPRINTF("\n%s%s[KRONOS-X v5.0] Selected stages verified with 0 failures. Clean shutdown complete.%s\n\n",
                 C_GRN, C_BOLD, C_RST);
     } else {
         KPRINTF("\n%s%s[KRONOS-X v5.0] %d verification failure(s) detected!%s\n\n",

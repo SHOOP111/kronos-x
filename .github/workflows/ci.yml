@@ -137,6 +137,35 @@ jobs:
           echo "=== Test Suite (oversubscribed 8 vCores) ==="
           timeout -s KILL 120 ./test_suite --cores 8
 
+  reactor-contract:
+    name: Native Stage 6 (raw ring, forced epoll, seccomp fallback)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build standalone engine and restrictive test launcher
+        run: |
+          gcc -std=gnu11 -O3 -Wall -Wextra -Wshadow -Werror -pthread kernel.c -o kronos
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror tests/deny_uring.c -o deny-uring
+      - name: Backpressure and wakeups on epoll (including a single worker)
+        run: |
+          for cores in 1 4 8; do
+            for iteration in 1 2 3; do
+              KRONOS_IO_BACKEND=epoll timeout -k 5 45 ./kronos --io-only --cores "$cores" --quantum-us 200 --json > report.json
+              python3 tests/check_io_report.py epoll < report.json
+            done
+          done
+      - name: Actual EPERM during setup must transparently select epoll
+        run: |
+          timeout -k 5 45 ./deny-uring ./kronos --io-only --cores 4 --json > report.json
+          python3 tests/check_io_report.py epoll < report.json
+      - name: Native ring completions (no silent fallback)
+        run: |
+          for iteration in 1 2 3; do
+            KRONOS_IO_BACKEND=uring timeout -k 5 45 ./kronos --io-only --cores 4 --quantum-us 200 --json > report.json
+            python3 tests/check_io_report.py uring < report.json
+          done
+
   cross-microarch:
     name: "QEMU x86-64: Nehalem / SandyBridge / Haswell / Skylake-Client"
     runs-on: ubuntu-24.04

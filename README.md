@@ -1,6 +1,6 @@
 # KRONOS-X v5.0
 
-Single-file Linux `x86_64` userspace fiber runtime, JIT, and CPU benchmark engine written in C11 and hand-written `x86_64` assembly (`kernel.c`).
+Single-file Linux `x86_64` userspace fiber runtime, async I/O reactor, JIT, and CPU benchmark engine written in C11 and hand-written `x86_64` assembly (`kernel.c`).
 
 Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time ISA flags (`-mavx2`, `-mfma`, `-mavx512f`, `-lm` are **not** required) — all SIMD kernels, hardware canaries, and JIT codegen paths are dispatched dynamically from runtime CPUID + XCR0 + per-core ISA intersection.
 
@@ -34,6 +34,20 @@ Zero external dependencies beyond POSIX/Linux (`-pthread`). Zero compile-time IS
      - AVX2+FMA `6x16` with aligned-redzone AVX `pack_A`.
      - Portable scalar fallback.
 
+### Fiber I/O
+
+```c
+ssize_t kronos_async_read(int fd, void *buf, size_t size);
+ssize_t kronos_async_write(int fd, const void *buf, size_t size);
+int kronos_async_accept(int listener, struct sockaddr *peer, socklen_t *peer_size);
+```
+
+These single-file APIs suspend the **calling fiber**, not its worker. Like `read`/`write`, a successful result may be short and a read may return EOF. On failure they return `-1` with fiber errno set; success preserves the incoming errno and floating-point environment. Calling outside a fiber fails with `EPERM`. Accepted descriptors have `O_NONBLOCK` and `FD_CLOEXEC`. Keep the descriptor, buffer, and address arguments valid until return. Do not close or reuse an outstanding fd, change its flags concurrently, or depend on shutdown to cancel it. As with POSIX `write`, applications must account for `SIGPIPE`.
+
+Each worker owns its SQ, CQ, and epoll instance. The CQ fd, a nonblocking eventfd doorbell for scheduler work, and readiness watches share one wait. The worker publishes the SQE **after** saving the fiber, and drains completions before dispatch and on idle wakes. Direct handoffs publish the previous unpinned fiber to the local deque. Every 61 dispatches a rotating fairness turn considers the inbox, global ring, overflow, oldest local fiber and pinned queue; pending I/O forces a return to the scheduler for its turn.
+
+`KRONOS_IO_BACKEND=auto` (default) attempts raw `io_uring` without liburing and falls back when setup, mappings, required features or enter are unavailable. `epoll` forces the fallback; `uring` requires a usable ring or reports the setup error. Nonblocking streams/listeners work on both backends. Epoll uses a one-shot duplicate fd per blocked request so multiple fibers can wait on the same fd; it never flips `O_NONBLOCK` on a shared open file description. Normal blocking sockets support reads/writes via `MSG_DONTWAIT`; open pipes and listeners nonblocking for portability. An unsupported blocking stream returns `EOPNOTSUPP`. Regular files use the current file offset and, on fallback, one lazily created file-I/O helper per worker. Full rings spill to the same fallback instead of putting writers behind a ring full of waiting readers.
+
 ### Runtime contracts
 
 Probe, initialize, and shut down on the same host thread; start each new lifecycle with a fresh probe. Shutdown drains work rather than cancelling it. Cooperative yields may migrate unpinned fibers, but an asynchronous interruption resumes on the same worker. The runtime reserves SIGUSR1 and refuses to disable an active CET shadow stack. K-ISA backward branches require `KBPF_CAP_BOUNDED_LOOP`; raw unbounded memory capabilities are for trusted host programs only.
@@ -41,10 +55,10 @@ Probe, initialize, and shut down on the same host thread; start each new lifecyc
 ## Building & Running (Linux x86_64)
 
 ```bash
-gcc -std=c11 -O3 -Wall -Wextra -Wshadow -pthread kernel.c -o kronos
+gcc -std=gnu11 -O3 -Wall -Wextra -Wshadow -pthread kernel.c -o kronos
 ./kronos [--cores N] [--gemm N] [--quantum-us Q] \
          [--gemm-kernel auto|avx512|avx512-9x48|avx2|scalar] \
-         [--no-color] [--json | --csv]
+         [--io-only] [--no-color] [--json | --csv]
 ```
 
 ## White-Box Adversarial Test Suite

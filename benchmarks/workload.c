@@ -132,7 +132,15 @@ int main(int argc, char **argv) {
     kronos_spawn_batch_pinned(bench_yield, args, sizeof(args[0]), 2*p, 0);
     latch_wait(&done);
     double yield_ns = (double)delta(start) / (2*p*YIELDS);
-    for (int i = 0; i < 2*p; ++i) require_result(args[i].count == YIELDS, "yield");
+    for (int i = 0; i < 2*p; ++i) require_result(args[i].count == YIELDS, "pinned yield");
+
+    latch_init(&done, (uint32_t)(2*p));
+    for (int i = 0; i < 2*p; ++i) args[i].count = 0;
+    start = monotonic_ns();
+    kronos_spawn_batch(bench_yield, args, sizeof(args[0]), 2*p, 0);
+    latch_wait(&done);
+    double mux_ns = (double)delta(start) / (2*p*YIELDS);
+    for (int i = 0; i < 2*p; ++i) require_result(args[i].count == YIELDS, "unpinned mux yield");
 
     latch_init(&done, (uint32_t)p);
     start = monotonic_ns();
@@ -162,7 +170,7 @@ int main(int argc, char **argv) {
     require_result(received == msgs && sum == msgs*(msgs+1)/2, "channel");
     kronos_shutdown();
     printf("{\"kernel\":\"%s\",\"cores\":%d,\"dim\":%d,\"gemm_gflops\":%.6f,"
-           "\"yield_ns\":%.6f,\"slab_mops\":%.6f,\"channel_mmsgs\":%.6f}\n",
-           kd->short_name, p, n, gflops, yield_ns, slab, mmsgs);
+           "\"yield_ns\":%.6f,\"mux_yield_ns\":%.6f,\"slab_mops\":%.6f,\"channel_mmsgs\":%.6f}\n",
+           kd->short_name, p, n, gflops, yield_ns, mux_ns, slab, mmsgs);
     return 0;
 }
